@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bwmarrin/snowflake"
@@ -131,6 +132,7 @@ func open(opt Options) (*DB, error) {
 	db.flock = fileLock
 
 	if bm, err := NewBucketManager(opt.Dir); err == nil {
+		bm.syncEnable = opt.SyncEnable
 		db.bucketMgr = bm
 	} else {
 		return nil, err
@@ -571,8 +573,11 @@ func syncDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	defer func() { _ = d.Close() }()
+	if err := d.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+		return err
+	}
+	return nil
 }
 
 // getMaxFileIDAndFileIds returns max fileId and fileIds.
