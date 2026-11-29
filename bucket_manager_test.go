@@ -1,6 +1,8 @@
 package nutsdb
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -108,4 +110,102 @@ func txDeleteBucketFunc(t *testing.T, db *DB, bucket string, ds uint16, expectEr
 		return nil
 	})
 	AssertErr(t, err, finalExpectErr)
+}
+
+func TestBucketManager_SyncOnSubmit(t *testing.T) {
+	r := require.New(t)
+	dir := filepath.Join(t.TempDir(), "nutsdb_sync_bucket_meta")
+	db, err := Open(DefaultOptions, WithDir(dir), WithSyncEnable(true))
+	r.NoError(err)
+	defer func() {
+		if !db.IsClose() {
+			r.NoError(db.Close())
+		}
+	}()
+
+	var syncCalls int
+	var injectedErr error
+	db.bucketMgr.syncFile = func(f *os.File) error {
+		syncCalls++
+		if injectedErr != nil {
+			return injectedErr
+		}
+		return f.Sync()
+	}
+
+	const bucket = "sync_bucket"
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, bucket)
+	}))
+	r.Equal(1, syncCalls, "creating a bucket with SyncEnable=true must fsync bucket.Meta")
+
+	// Regular key writes with no bucket changes must not trigger extra bucket.Meta fsyncs.
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.Put(bucket, []byte("k1"), []byte("v1"), Persistent)
+	}))
+	r.Equal(1, syncCalls, "key-only commits must not fsync bucket.Meta")
+
+	// Deleting a bucket must also fsync bucket.Meta.
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.DeleteBucket(DataStructureBTree, bucket)
+	}))
+	r.Equal(2, syncCalls, "deleting a bucket with SyncEnable=true must fsync bucket.Meta")
+
+	// Sync error must fail Commit without mutating in-memory bucket metadata.
+	injectedErr = errors.New("injected fsync failure")
+	err = db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, "failed_bucket")
+	})
+	r.ErrorIs(err, injectedErr)
+	r.False(db.bucketMgr.ExistBucket(DataStructureBTree, "failed_bucket"))
+	injectedErr = nil
+
+	// Recreate a bucket, put a key, and also exercise a failed DeleteBucket sync.
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, bucket)
+	}))
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.Put(bucket, []byte("k2"), []byte("v2"), Persistent)
+	}))
+
+	injectedErr = errors.New("injected delete fsync failure")
+	err = db.Update(func(tx *Tx) error {
+		return tx.DeleteBucket(DataStructureBTree, bucket)
+	})
+	r.ErrorIs(err, injectedErr)
+	r.True(db.bucketMgr.ExistBucket(DataStructureBTree, bucket))
+	injectedErr = nil
+
+	r.NoError(db.Close())
+
+	reopened, err := Open(DefaultOptions, WithDir(dir), WithSyncEnable(true))
+	r.NoError(err)
+	defer func() { _ = reopened.Close() }()
+	r.False(reopened.bucketMgr.ExistBucket(DataStructureBTree, "failed_bucket"))
+	r.True(reopened.bucketMgr.ExistBucket(DataStructureBTree, bucket))
+	r.NoError(reopened.View(func(tx *Tx) error {
+		val, err := tx.Get(bucket, []byte("k2"))
+		r.NoError(err)
+		r.Equal([]byte("v2"), val)
+		return nil
+	}))
+}
+
+func TestBucketManager_NoSyncWhenDisabled(t *testing.T) {
+	r := require.New(t)
+	dir := filepath.Join(t.TempDir(), "nutsdb_nosync_bucket_meta")
+	db, err := Open(DefaultOptions, WithDir(dir), WithSyncEnable(false))
+	r.NoError(err)
+	defer func() { _ = db.Close() }()
+
+	var syncCalls int
+	db.bucketMgr.syncFile = func(f *os.File) error {
+		syncCalls++
+		return f.Sync()
+	}
+
+	r.NoError(db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, "nosync_bucket")
+	}))
+	r.Equal(0, syncCalls, "creating a bucket with SyncEnable=false must not fsync bucket.Meta")
 }

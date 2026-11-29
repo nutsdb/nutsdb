@@ -2,6 +2,7 @@ package nutsdb
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -13,7 +14,9 @@ var ErrBucketNotExist = errors.New("bucket not found")
 const BucketStoreFileName = "bucket.Meta"
 
 type BucketManager struct {
-	fd *os.File
+	fd         *os.File
+	syncEnable bool
+	syncFile   func(*os.File) error
 	// BucketInfoMapper BucketID => Bucket itself
 	BucketInfoMapper core.InfoMapperInBucket
 	BucketIDMarker   core.IDMarkerInBucket
@@ -23,11 +26,14 @@ type BucketManager struct {
 
 func NewBucketManager(dir string) (*BucketManager, error) {
 	bm := &BucketManager{
+		syncEnable:       true,
+		syncFile:         (*os.File).Sync,
 		BucketInfoMapper: make(core.InfoMapperInBucket),
 		BucketIDMarker:   make(core.IDMarkerInBucket),
 	}
 	bucketFilePath := filepath.Join(dir, BucketStoreFileName)
 	_, err := os.Stat(bucketFilePath)
+	created := err != nil && errors.Is(err, os.ErrNotExist)
 	mode := os.O_RDWR
 	if err != nil {
 		mode |= os.O_CREATE
@@ -35,6 +41,12 @@ func NewBucketManager(dir string) (*BucketManager, error) {
 	fd, err := os.OpenFile(bucketFilePath, mode, os.ModePerm)
 	if err != nil {
 		return nil, err
+	}
+	if created {
+		if err := syncDir(dir); err != nil {
+			_ = fd.Close()
+			return nil, err
+		}
 	}
 	bm.fd = fd
 	bm.Gen = &IDGenerator{currentMaxId: 0}
@@ -48,10 +60,37 @@ type bucketSubmitRequest struct {
 }
 
 func (bm *BucketManager) SubmitPendingBucketChange(reqs []*bucketSubmitRequest) error {
+	if len(reqs) == 0 {
+		return nil
+	}
 	bytes := make([]byte, 0)
 	for _, req := range reqs {
 		bs := req.bucket.Encode()
 		bytes = append(bytes, bs...)
+	}
+	origOff, err := bm.fd.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	rollback := func() {
+		_ = bm.fd.Truncate(origOff)
+		_, _ = bm.fd.Seek(origOff, io.SeekStart)
+	}
+	if _, err := bm.fd.Write(bytes); err != nil {
+		rollback()
+		return err
+	}
+	if bm.syncEnable {
+		syncFn := bm.syncFile
+		if syncFn == nil {
+			syncFn = (*os.File).Sync
+		}
+		if err := syncFn(bm.fd); err != nil {
+			rollback()
+			return err
+		}
+	}
+	for _, req := range reqs {
 		// update the marker info
 		if _, exist := bm.BucketIDMarker[req.name]; !exist {
 			bm.BucketIDMarker[req.name] = map[core.Ds]core.BucketId{}
@@ -71,8 +110,7 @@ func (bm *BucketManager) SubmitPendingBucketChange(reqs []*bucketSubmitRequest) 
 			delete(bm.BucketInfoMapper, req.bucket.Id)
 		}
 	}
-	_, err := bm.fd.Write(bytes)
-	return err
+	return nil
 }
 
 type IDGenerator struct {
