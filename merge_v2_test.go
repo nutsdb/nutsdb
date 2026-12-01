@@ -2,6 +2,7 @@ package nutsdb
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -3020,5 +3021,466 @@ func TestMergeV2ApplyLookupKeepsMovedRecord(t *testing.T) {
 		if r.Timestamp != timestamp || r.TTL != Persistent {
 			t.Fatalf("%s record metadata changed by applyLookup: %+v", name, r)
 		}
+	}
+}
+
+// readMergedEntries returns every entry stored in the merge data files of dir.
+func readMergedEntries(t *testing.T, dir string) []*core.Entry {
+	t.Helper()
+
+	_, mergeIDs, err := enumerateDataFileIDs(dir)
+	if err != nil {
+		t.Fatalf("enumerate data files: %v", err)
+	}
+
+	var entries []*core.Entry
+	for _, fid := range mergeIDs {
+		path := getDataPath(fid, dir)
+		fr, err := newFileRecovery(path, 4*KB)
+		if err != nil {
+			t.Fatalf("open merge data file %s: %v", path, err)
+		}
+
+		off := int64(0)
+		for off < fr.size {
+			entry, err := fr.readEntry(off)
+			if err != nil || entry == nil {
+				break
+			}
+			entries = append(entries, entry)
+			off += entry.Size()
+		}
+
+		if err := fr.release(); err != nil {
+			t.Fatalf("release merge data file %s: %v", path, err)
+		}
+	}
+	return entries
+}
+
+// rotateToNewDataFile writes filler entries until the active data file rotates.
+func rotateToNewDataFile(t *testing.T, db *DB, bucket string) {
+	t.Helper()
+
+	startID := db.MaxFileID
+	filler := bytes.Repeat([]byte("x"), 100)
+	for i := 0; i < 100000; i++ {
+		key := []byte(fmt.Sprintf("filler-%d-%d", startID, i))
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Put(bucket, key, filler, Persistent)
+		}); err != nil {
+			t.Fatalf("write filler: %v", err)
+		}
+		if db.MaxFileID != startID {
+			return
+		}
+	}
+	t.Fatal("active data file did not rotate")
+}
+
+// TestMergeV2SetRewritesOnlyLiveMember checks that a member added, removed and
+// added again across several data files is rewritten once: only the entry the
+// index points at is live, historical duplicates must be dropped.
+func TestMergeV2SetRewritesOnlyLiveMember(t *testing.T) {
+	for _, hint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hint=%v", hint), func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.SegmentSize = 4 * KB
+			opts.EnableMergeV2 = true
+			opts.EnableHintFile = hint
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			if err := db.Update(func(tx *Tx) error {
+				if err := tx.NewBucket(DataStructureSet, "set"); err != nil {
+					return err
+				}
+				return tx.NewBucket(DataStructureBTree, "filler")
+			}); err != nil {
+				t.Fatalf("create buckets: %v", err)
+			}
+
+			key := []byte("member-key")
+			member := []byte("member")
+
+			if err := db.Update(func(tx *Tx) error { return tx.SAdd("set", key, member) }); err != nil {
+				t.Fatalf("SAdd: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+
+			if err := db.Update(func(tx *Tx) error { return tx.SRem("set", key, member) }); err != nil {
+				t.Fatalf("SRem: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+
+			if err := db.Update(func(tx *Tx) error { return tx.SAdd("set", key, member) }); err != nil {
+				t.Fatalf("SAdd again: %v", err)
+			}
+
+			if err := db.Merge(); err != nil {
+				t.Fatalf("merge: %v", err)
+			}
+
+			rewritten := 0
+			for _, entry := range readMergedEntries(t, opts.Dir) {
+				if entry.Meta.Ds != DataStructureSet || !bytes.Equal(entry.Key, key) || !bytes.Equal(entry.Value, member) {
+					continue
+				}
+				rewritten++
+			}
+			if rewritten != 1 {
+				t.Fatalf("rewrote %d set entries for the member, want 1", rewritten)
+			}
+
+			assertMember := func(db *DB) {
+				t.Helper()
+				if err := db.View(func(tx *Tx) error {
+					ok, err := tx.SIsMember("set", key, member)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return fmt.Errorf("member missing after merge")
+					}
+					card, err := tx.SCard("set", key)
+					if err != nil {
+						return err
+					}
+					if card != 1 {
+						return fmt.Errorf("set has %d members, want 1", card)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			assertMember(db)
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			db, err = Open(opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			assertMember(db)
+		})
+	}
+}
+
+// TestMergeV2SortedSetRewritesOnlyLiveMember checks that repeated ZAdd calls
+// with the same score and a ZAdd -> ZRem -> ZAdd cycle across several data
+// files leave exactly one live entry per member in the merge output.
+func TestMergeV2SortedSetRewritesOnlyLiveMember(t *testing.T) {
+	for _, hint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hint=%v", hint), func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.SegmentSize = 4 * KB
+			opts.EnableMergeV2 = true
+			opts.EnableHintFile = hint
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			if err := db.Update(func(tx *Tx) error {
+				if err := tx.NewBucket(DataStructureSortedSet, "zset"); err != nil {
+					return err
+				}
+				return tx.NewBucket(DataStructureBTree, "filler")
+			}); err != nil {
+				t.Fatalf("create buckets: %v", err)
+			}
+
+			member := []byte("member")
+			repeatKey := []byte("zset-repeat")
+			readdKey := []byte("zset-readd")
+
+			// Three identical ZAdd calls of one member spread over three files.
+			if err := db.Update(func(tx *Tx) error { return tx.ZAdd("zset", repeatKey, 1.5, member) }); err != nil {
+				t.Fatalf("ZAdd: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+			if err := db.Update(func(tx *Tx) error { return tx.ZAdd("zset", repeatKey, 1.5, member) }); err != nil {
+				t.Fatalf("ZAdd again: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+			if err := db.Update(func(tx *Tx) error { return tx.ZAdd("zset", repeatKey, 1.5, member) }); err != nil {
+				t.Fatalf("ZAdd third time: %v", err)
+			}
+
+			// ZAdd -> ZRem -> ZAdd of another member.
+			if err := db.Update(func(tx *Tx) error { return tx.ZAdd("zset", readdKey, 2.5, member) }); err != nil {
+				t.Fatalf("ZAdd before ZRem: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+			if err := db.Update(func(tx *Tx) error { return tx.ZRem("zset", readdKey, member) }); err != nil {
+				t.Fatalf("ZRem: %v", err)
+			}
+			rotateToNewDataFile(t, db, "filler")
+			if err := db.Update(func(tx *Tx) error { return tx.ZAdd("zset", readdKey, 2.5, member) }); err != nil {
+				t.Fatalf("ZAdd after ZRem: %v", err)
+			}
+
+			if err := db.Merge(); err != nil {
+				t.Fatalf("merge: %v", err)
+			}
+
+			encodeKey := func(key []byte, score string) string {
+				return string(key) + SeparatorForZSetKey + score
+			}
+
+			counts := map[string]int{}
+			for _, entry := range readMergedEntries(t, opts.Dir) {
+				if entry.Meta.Ds != DataStructureSortedSet || !bytes.Equal(entry.Value, member) {
+					continue
+				}
+				counts[string(entry.Key)]++
+			}
+			if got := counts[encodeKey(repeatKey, "1.5")]; got != 1 {
+				t.Fatalf("rewrote %d repeated ZAdd entries, want 1", got)
+			}
+			if got := counts[encodeKey(readdKey, "2.5")]; got != 1 {
+				t.Fatalf("rewrote %d re-added entries, want 1", got)
+			}
+
+			assertMembers := func(db *DB) {
+				t.Helper()
+				if err := db.View(func(tx *Tx) error {
+					for key, want := range map[string]float64{string(repeatKey): 1.5, string(readdKey): 2.5} {
+						score, err := tx.ZScore("zset", []byte(key), member)
+						if err != nil {
+							return fmt.Errorf("ZScore %s: %w", key, err)
+						}
+						if score != want {
+							return fmt.Errorf("ZScore %s = %v, want %v", key, score, want)
+						}
+						card, err := tx.ZCard("zset", []byte(key))
+						if err != nil {
+							return fmt.Errorf("ZCard %s: %w", key, err)
+						}
+						if card != 1 {
+							return fmt.Errorf("ZCard %s = %d, want 1", key, card)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			assertMembers(db)
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			db, err = Open(opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			assertMembers(db)
+		})
+	}
+}
+
+// TestMergeV2IsPendingBtreeEntryReadOnly checks that checking a BTree entry
+// keeps the index untouched: expired records are reported as not pending
+// without being deleted from the BTree and without queueing expiration events.
+func TestMergeV2IsPendingBtreeEntryReadOnly(t *testing.T) {
+	clk := ttl.NewMockClock(1_000_000)
+
+	expiredEvents := make(chan []*ttl.ExpirationEvent, 8)
+	cfg := ttl.DefaultConfig()
+	cfg.EnableTimingWheel = false
+	cfg.BatchTimeout = 10 * time.Millisecond
+	svc := ttl.NewService(clk, cfg, func(events []*ttl.ExpirationEvent) {
+		expiredEvents <- events
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("start ttl service: %v", err)
+	}
+	defer func() { _ = svc.Stop(time.Second) }()
+
+	db := &DB{opt: DefaultOptions}
+	db.Index = db.newIndex()
+	db.ttlService = svc
+
+	bucketID := core.BucketId(7)
+	bt := db.Index.BTree.GetWithDefault(bucketID)
+
+	expired := &core.Record{Key: []byte("expired"), FileID: 3, DataPos: 100, Timestamp: 999_000, TTL: 1}
+	bt.InsertRecord(expired.Key, expired)
+
+	expiredEntry := createTestEntry(bucketID, []byte("expired"), []byte("v"), DataSetFlag, Committed, 1, 999_000, 1, DataStructureBTree)
+	if db.isPendingBtreeEntry(expiredEntry, 3, 100) {
+		t.Fatal("expired entry must not be pending")
+	}
+	if _, ok := bt.FindForVerification(expired.Key); !ok {
+		t.Fatal("isPendingBtreeEntry must not delete expired records from the BTree")
+	}
+
+	// Reading an expired record through the regular lookup path queues an
+	// expiration event; the read-only check must not trigger that side effect.
+	select {
+	case events := <-expiredEvents:
+		t.Fatalf("isPendingBtreeEntry queued %d expiration events", len(events))
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	live := &core.Record{Key: []byte("live"), FileID: 4, DataPos: 200, Timestamp: 1_000_000}
+	bt.InsertRecord(live.Key, live)
+	liveEntry := createTestEntry(bucketID, []byte("live"), []byte("v"), DataSetFlag, Committed, Persistent, 1_000_000, 2, DataStructureBTree)
+
+	if !db.isPendingBtreeEntry(liveEntry, 4, 200) {
+		t.Fatal("live entry at the indexed position must be pending")
+	}
+	if db.isPendingBtreeEntry(liveEntry, 4, 201) {
+		t.Fatal("live entry at a different offset must not be pending")
+	}
+}
+
+// TestMergeV2ExpiredBTreeEntriesSkippedWithConcurrentViews runs a merge over
+// historical BTree entries whose live versions have expired, while read
+// transactions iterate the same index. The merge must skip those records
+// without mutating the BTree under the shared lock.
+func TestMergeV2ExpiredBTreeEntriesSkippedWithConcurrentViews(t *testing.T) {
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SegmentSize = 8 * KB
+	opts.EnableMergeV2 = true
+	opts.SyncEnable = false
+	ttlConfig := ttl.DefaultConfig()
+	ttlConfig.EnableTimingWheel = false
+	opts.TTLConfig = ttlConfig
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, "kv")
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	const n = 64
+	for i := 0; i < n; i++ {
+		key := []byte(fmt.Sprintf("ttl-key-%03d", i))
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Put("kv", key, []byte("persistent"), Persistent)
+		}); err != nil {
+			t.Fatalf("put persistent: %v", err)
+		}
+	}
+	rotateToNewDataFile(t, db, "kv")
+
+	// Every key gets a short-TTL version whose index record expires below.
+	for i := 0; i < n; i++ {
+		key := []byte(fmt.Sprintf("ttl-key-%03d", i))
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Put("kv", key, []byte("ttl"), 3600)
+		}); err != nil {
+			t.Fatalf("put ttl: %v", err)
+		}
+	}
+	rotateToNewDataFile(t, db, "kv")
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.Put("kv", []byte("live"), []byte("live"), Persistent)
+	}); err != nil {
+		t.Fatalf("put live: %v", err)
+	}
+
+	// Expire the TTL versions without touching the persistent data entries.
+	clk := ttl.NewMockClock(time.Now().UnixMilli())
+	db.ttlService.SetClock(clk)
+	clk.AdvanceTime(2 * time.Hour)
+
+	stop := make(chan struct{})
+	readerErr := make(chan error, 4)
+	var readers sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := db.View(func(tx *Tx) error {
+					_, err := tx.Get("kv", []byte("live"))
+					return err
+				}); err != nil {
+					select {
+					case readerErr <- err:
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	mergeErr := db.Merge()
+	close(stop)
+	readers.Wait()
+	if mergeErr != nil {
+		t.Fatalf("merge: %v", mergeErr)
+	}
+	select {
+	case err := <-readerErr:
+		t.Fatalf("concurrent view failed: %v", err)
+	default:
+	}
+
+	bucket, err := db.bucketMgr.GetBucket(DataStructureBTree, "kv")
+	if err != nil {
+		t.Fatalf("get bucket: %v", err)
+	}
+	idx, exist := db.Index.BTree.exist(bucket.Id)
+	if !exist {
+		t.Fatal("kv bucket index missing")
+	}
+
+	// The expired records must still be in the BTree: merge must not delete
+	// them while holding only the read lock.
+	for i := 0; i < n; i++ {
+		key := []byte(fmt.Sprintf("ttl-key-%03d", i))
+		if _, ok := idx.FindForVerification(key); !ok {
+			t.Fatalf("merge removed expired key %s from the BTree index", key)
+		}
+	}
+
+	liveCount := 0
+	for _, entry := range readMergedEntries(t, opts.Dir) {
+		if entry.Meta.Ds != DataStructureBTree {
+			continue
+		}
+		if bytes.Equal(entry.Value, []byte("ttl")) {
+			t.Fatalf("expired entry for key %s was rewritten by the merge", entry.Key)
+		}
+		if bytes.Equal(entry.Value, []byte("live")) {
+			liveCount++
+		}
+	}
+	if liveCount != 1 {
+		t.Fatalf("rewrote %d live entries, want 1", liveCount)
 	}
 }
