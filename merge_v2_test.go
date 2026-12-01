@@ -3484,3 +3484,432 @@ func TestMergeV2ExpiredBTreeEntriesSkippedWithConcurrentViews(t *testing.T) {
 		t.Fatalf("rewrote %d live entries, want 1", liveCount)
 	}
 }
+
+// mergeV2CollectionReplayCase describes a cut-point snapshot regression: the
+// concurrent operations are committed after prepare() rotated the active file
+// and before rewrite() scans the pending files.
+type mergeV2CollectionReplayCase struct {
+	bucket     string
+	ds         uint16
+	setup      func(t *testing.T, db *DB)
+	concurrent func(t *testing.T, db *DB)
+	verify     func(t *testing.T, db *DB)
+}
+
+// testMergeV2CollectionReplay drives a merge up to the cut point, runs the
+// concurrent collection operations against the new active file, completes the
+// merge, and verifies the resulting state in memory and after a reopen. Both
+// hint file modes are exercised because they replay the merge output through
+// different recovery paths.
+func testMergeV2CollectionReplay(t *testing.T, c *mergeV2CollectionReplayCase) {
+	t.Helper()
+
+	for _, enableHintFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hintfile=%t", enableHintFile), func(t *testing.T) {
+			dir := t.TempDir()
+
+			opts := DefaultOptions
+			opts.Dir = dir
+			opts.SegmentSize = 8 * 1024
+			opts.EnableMergeV2 = true
+			opts.EnableHintFile = enableHintFile
+			opts.RWMode = FileIO
+
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() {
+				if db != nil {
+					_ = db.Close()
+				}
+			}()
+
+			if err := db.Update(func(tx *Tx) error {
+				return tx.NewBucket(c.ds, c.bucket)
+			}); err != nil {
+				t.Fatalf("create bucket: %v", err)
+			}
+			c.setup(t, db)
+
+			userIDs, _, err := enumerateDataFileIDs(dir)
+			if err != nil {
+				t.Fatalf("enumerate data files: %v", err)
+			}
+			if len(userIDs) < 2 {
+				t.Fatalf("expected at least 2 data files, got %d", len(userIDs))
+			}
+
+			job := &mergeV2Job{db: db}
+			if err := job.prepare(); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer job.finish()
+			if err := job.enterWritingState(); err != nil {
+				t.Fatalf("enterWritingState: %v", err)
+			}
+
+			// These operations are committed to the active file created by
+			// prepare(), i.e. after the merge cut point.
+			c.concurrent(t, db)
+
+			if err := job.rewrite(); err != nil {
+				t.Fatalf("rewrite: %v", err)
+			}
+			if err := job.writeHints(); err != nil {
+				t.Fatalf("writeHints: %v", err)
+			}
+			if err := job.finalizeOutputs(); err != nil {
+				t.Fatalf("finalizeOutputs: %v", err)
+			}
+			if err := job.commit(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if err := job.cleanupOldFiles(); err != nil {
+				t.Fatalf("cleanupOldFiles: %v", err)
+			}
+
+			c.verify(t, db)
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close db: %v", err)
+			}
+			db = nil
+
+			db, err = Open(opts)
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			c.verify(t, db)
+		})
+	}
+}
+
+func TestMergeV2CollectionSnapshotListReplay(t *testing.T) {
+	const bucket = "list-bucket"
+	mainKey := []byte("list-target")
+	poppedKey := []byte("list-popped-empty")
+	singleKey := []byte("list-single")
+	fillerValue := bytes.Repeat([]byte("f"), 512)
+
+	c := &mergeV2CollectionReplayCase{
+		bucket: bucket,
+		ds:     DataStructureList,
+		setup: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, mainKey, []byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e"), []byte("f"))
+			}); err != nil {
+				t.Fatalf("seed main list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, poppedKey, []byte("x"), []byte("y"))
+			}); err != nil {
+				t.Fatalf("seed emptied list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, singleKey, []byte("only"))
+			}); err != nil {
+				t.Fatalf("seed single-element list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.ExpireList(bucket, mainKey, 3600)
+			}); err != nil {
+				t.Fatalf("set list TTL: %v", err)
+			}
+			for i := 0; i < 24; i++ {
+				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
+				key := []byte(fmt.Sprintf("list-fill-%02d", i))
+				if err := db.Update(func(tx *Tx) error {
+					return tx.RPush(bucket, key, filler)
+				}); err != nil {
+					t.Fatalf("seed filler %d: %v", i, err)
+				}
+			}
+		},
+		concurrent: func(t *testing.T, db *DB) {
+			t.Helper()
+			ops := []struct {
+				name string
+				fn   func(tx *Tx) error
+			}{
+				{"LPop", func(tx *Tx) error { _, err := tx.LPop(bucket, mainKey); return err }},
+				{"RPop", func(tx *Tx) error { _, err := tx.RPop(bucket, mainKey); return err }},
+				{"LRem", func(tx *Tx) error { return tx.LRem(bucket, mainKey, 1, []byte("c")) }},
+				{"LTrim", func(tx *Tx) error { return tx.LTrim(bucket, mainKey, 1, 2) }},
+				{"LRemByIndex", func(tx *Tx) error { return tx.LRemByIndex(bucket, mainKey, 0) }},
+				{"LPop first", func(tx *Tx) error { _, err := tx.LPop(bucket, poppedKey); return err }},
+				{"LPop last", func(tx *Tx) error { _, err := tx.LPop(bucket, poppedKey); return err }},
+				{"RPop last", func(tx *Tx) error { _, err := tx.RPop(bucket, singleKey); return err }},
+			}
+			for _, op := range ops {
+				if err := db.Update(op.fn); err != nil {
+					t.Fatalf("concurrent %s: %v", op.name, err)
+				}
+			}
+		},
+		verify: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.View(func(tx *Tx) error {
+				items, err := tx.LRange(bucket, mainKey, 0, -1)
+				if err != nil {
+					return fmt.Errorf("LRange main list: %w", err)
+				}
+				if len(items) != 1 || !bytes.Equal(items[0], []byte("e")) {
+					return fmt.Errorf("main list = %q, want [e]", items)
+				}
+				for _, key := range [][]byte{poppedKey, singleKey} {
+					size, err := tx.LSize(bucket, key)
+					if err != nil {
+						return fmt.Errorf("LSize(%s): %w", key, err)
+					}
+					if size != 0 {
+						return fmt.Errorf("LSize(%s) = %d, want 0", key, size)
+					}
+				}
+				ttl, err := tx.GetListTTL(bucket, mainKey)
+				if err != nil {
+					return fmt.Errorf("GetListTTL: %w", err)
+				}
+				if ttl == 0 {
+					return fmt.Errorf("main list TTL was lost by the merge")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+		},
+	}
+
+	testMergeV2CollectionReplay(t, c)
+}
+
+func TestMergeV2CollectionSnapshotSortedSetReplay(t *testing.T) {
+	const bucket = "zset-bucket"
+	mainKey := []byte("zset-target")
+	emptiedKey := []byte("zset-emptied")
+	fillerValue := bytes.Repeat([]byte("v"), 512)
+
+	c := &mergeV2CollectionReplayCase{
+		bucket: bucket,
+		ds:     DataStructureSortedSet,
+		setup: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.Update(func(tx *Tx) error {
+				for i := 1; i <= 6; i++ {
+					if err := tx.ZAdd(bucket, mainKey, float64(i), []byte(fmt.Sprintf("m%d", i))); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("seed main sorted set: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				if err := tx.ZAdd(bucket, emptiedKey, 1, []byte("e1")); err != nil {
+					return err
+				}
+				return tx.ZAdd(bucket, emptiedKey, 2, []byte("e2"))
+			}); err != nil {
+				t.Fatalf("seed emptied sorted set: %v", err)
+			}
+			for i := 0; i < 24; i++ {
+				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
+				if err := db.Update(func(tx *Tx) error {
+					return tx.ZAdd(bucket, []byte(fmt.Sprintf("zset-fill-%02d", i)), float64(i), filler)
+				}); err != nil {
+					t.Fatalf("seed filler %d: %v", i, err)
+				}
+			}
+		},
+		concurrent: func(t *testing.T, db *DB) {
+			t.Helper()
+			ops := []struct {
+				name string
+				fn   func(tx *Tx) error
+			}{
+				{"ZPopMin", func(tx *Tx) error {
+					_, err := tx.ZPopMin(bucket, mainKey)
+					return err
+				}},
+				{"ZPopMax", func(tx *Tx) error {
+					_, err := tx.ZPopMax(bucket, mainKey)
+					return err
+				}},
+				{"ZAdd", func(tx *Tx) error {
+					return tx.ZAdd(bucket, mainKey, 7, []byte("m7"))
+				}},
+				{"ZRemRangeByRank", func(tx *Tx) error {
+					return tx.ZRemRangeByRank(bucket, mainKey, 1, 1)
+				}},
+				{"ZRemRangeByRank to empty", func(tx *Tx) error {
+					return tx.ZRemRangeByRank(bucket, emptiedKey, 1, 2)
+				}},
+			}
+			for _, op := range ops {
+				if err := db.Update(op.fn); err != nil {
+					t.Fatalf("concurrent %s: %v", op.name, err)
+				}
+			}
+		},
+		verify: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.View(func(tx *Tx) error {
+				members, err := tx.ZMembers(bucket, mainKey)
+				if err != nil {
+					return fmt.Errorf("ZMembers main sorted set: %w", err)
+				}
+				got := make(map[string]float64, len(members))
+				for member := range members {
+					got[string(member.Value)] = member.Score
+				}
+				want := map[string]float64{"m3": 3, "m4": 4, "m5": 5, "m7": 7}
+				if len(got) != len(want) {
+					return fmt.Errorf("main sorted set = %v, want %v", got, want)
+				}
+				for value, score := range want {
+					if gotScore, ok := got[value]; !ok || gotScore != score {
+						return fmt.Errorf("main sorted set = %v, want %v", got, want)
+					}
+				}
+				card, err := tx.ZCard(bucket, emptiedKey)
+				if err != nil {
+					return fmt.Errorf("ZCard emptied sorted set: %w", err)
+				}
+				if card != 0 {
+					return fmt.Errorf("emptied sorted set card = %d, want 0", card)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+		},
+	}
+
+	testMergeV2CollectionReplay(t, c)
+}
+
+func TestMergeV2CollectionSnapshotSetReplay(t *testing.T) {
+	const bucket = "set-bucket"
+	removedKey := []byte("set-removed")
+	singleKey := []byte("set-single")
+	fillerValue := bytes.Repeat([]byte("m"), 512)
+
+	c := &mergeV2CollectionReplayCase{
+		bucket: bucket,
+		ds:     DataStructureSet,
+		setup: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.Update(func(tx *Tx) error {
+				return tx.SAdd(bucket, removedKey, []byte("r1"), []byte("r2"), []byte("r3"))
+			}); err != nil {
+				t.Fatalf("seed removed set: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.SAdd(bucket, singleKey, []byte("only"))
+			}); err != nil {
+				t.Fatalf("seed single-member set: %v", err)
+			}
+			for i := 0; i < 24; i++ {
+				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
+				key := []byte(fmt.Sprintf("set-fill-%02d", i))
+				if err := db.Update(func(tx *Tx) error {
+					return tx.SAdd(bucket, key, filler)
+				}); err != nil {
+					t.Fatalf("seed filler %d: %v", i, err)
+				}
+			}
+		},
+		concurrent: func(t *testing.T, db *DB) {
+			t.Helper()
+			ops := []struct {
+				name string
+				fn   func(tx *Tx) error
+			}{
+				{"SRem r1", func(tx *Tx) error { return tx.SRem(bucket, removedKey, []byte("r1")) }},
+				{"SRem r2", func(tx *Tx) error { return tx.SRem(bucket, removedKey, []byte("r2")) }},
+				{"SRem last r3", func(tx *Tx) error { return tx.SRem(bucket, removedKey, []byte("r3")) }},
+				{"SRem single last", func(tx *Tx) error { return tx.SRem(bucket, singleKey, []byte("only")) }},
+			}
+			for _, op := range ops {
+				if err := db.Update(op.fn); err != nil {
+					t.Fatalf("concurrent %s: %v", op.name, err)
+				}
+			}
+		},
+		verify: func(t *testing.T, db *DB) {
+			t.Helper()
+			if err := db.View(func(tx *Tx) error {
+				for _, key := range [][]byte{removedKey, singleKey} {
+					hasKey, err := tx.SHasKey(bucket, key)
+					if err != nil {
+						return fmt.Errorf("SHasKey(%s): %w", key, err)
+					}
+					if !hasKey {
+						return fmt.Errorf("set %s disappeared instead of being emptied", key)
+					}
+					card, err := tx.SCard(bucket, key)
+					if err != nil {
+						return fmt.Errorf("SCard(%s): %w", key, err)
+					}
+					if card != 0 {
+						return fmt.Errorf("SCard(%s) = %d, want 0", key, card)
+					}
+					members, err := tx.SMembers(bucket, key)
+					if err != nil {
+						return fmt.Errorf("SMembers(%s): %w", key, err)
+					}
+					if len(members) != 0 {
+						return fmt.Errorf("members(%s) = %q, want none", key, members)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+		},
+	}
+
+	testMergeV2CollectionReplay(t, c)
+}
+
+// TestMergeV2BuildSetIdxIgnoresMissingSet covers replaying a SRem whose set no
+// longer exists (e.g. its members were removed by an earlier pass): it must be
+// treated as a no-op instead of failing Open().
+func TestMergeV2BuildSetIdxIgnoresMissingSet(t *testing.T) {
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	const bucket = "set-bucket"
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureSet, bucket)
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	b, err := db.bucketMgr.GetBucket(DataStructureSet, bucket)
+	if err != nil {
+		t.Fatalf("get bucket: %v", err)
+	}
+
+	entry := core.NewEntry().
+		WithKey([]byte("missing-set")).
+		WithValue([]byte("member")).
+		WithMeta(core.NewMetaData().
+			WithBucketId(b.Id).
+			WithDs(DataStructureSet).
+			WithFlag(DataDeleteFlag))
+	record := core.NewRecord().WithKey(entry.Key).WithValue(entry.Value)
+
+	if err := db.buildSetIdx(record, entry); err != nil {
+		t.Fatalf("buildSetIdx on absent set: %v", err)
+	}
+}

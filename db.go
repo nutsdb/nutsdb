@@ -1007,7 +1007,10 @@ func (db *DB) buildSetIdx(record *core.Record, entry *core.Entry) error {
 			return fmt.Errorf("when build SetIdx SAdd index err: %s", err)
 		}
 	case DataDeleteFlag:
-		if err := s.SRem(string(key), val); err != nil {
+		// A SRem can be the only surviving record of a set whose members were
+		// merged away or removed by an earlier replay step; an absent set means
+		// the removal already took effect, not an error.
+		if err := s.SRem(string(key), val); err != nil && !errors.Is(err, ErrSetNotExist) {
 			return fmt.Errorf("when build SetIdx SRem index err: %s", err)
 		}
 	}

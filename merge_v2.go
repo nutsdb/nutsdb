@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"sort"
+	"time"
 
 	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/nutsdb/nutsdb/internal/utils"
+	"github.com/xujiajun/utils/strconv2"
 )
 
 // mergeV2Job manages the entire merge operation lifecycle.
@@ -66,6 +68,36 @@ type mergeV2Job struct {
 	outputSeqBase  int
 	valueHasher    hash.Hash32
 	onRewriteEntry func(*core.Entry)
+
+	// Collection cut-point snapshot. List, set and sorted set operations such
+	// as LPop, ZPopMin or SRem are not idempotent: replaying one against a
+	// merge file that already omitted the entries it removed in-memory would
+	// remove different, still-live entries. rewriteFile therefore filters
+	// collection entries against their liveness at the moment the active file
+	// was rotated (the cut point), so the operations replayed from the new
+	// active file apply to exactly the state they originally applied to.
+	// BTree entries are idempotent and stay guarded by the live index.
+	hasCollectionSnapshot bool
+	collectionLivePos     map[mergeFilePos]struct{}
+	listLiveTTL           map[mergeListTTLKey]mergeListTTLVal
+}
+
+// mergeFilePos identifies an entry by its location in a data file.
+type mergeFilePos struct {
+	fid int64
+	off uint64
+}
+
+// mergeListTTLKey identifies a list key for cut-point TTL tracking.
+type mergeListTTLKey struct {
+	bucketID core.BucketId
+	key      string
+}
+
+// mergeListTTLVal is the TTL state of a list key at the merge cut point.
+type mergeListTTLVal struct {
+	ttl       uint32
+	timestamp uint64
 }
 
 // mergeLookupEntry tracks minimal information needed to update indexes at commit time.
@@ -195,9 +227,104 @@ func (job *mergeV2Job) prepare() error {
 		return fmt.Errorf("failed to rotate active file for merge: %w", err)
 	}
 
+	// Capture the collection indexes at the cut point, while the index still
+	// reflects exactly the state of the sealed files. Concurrent collection
+	// operations committed after this point land in the new active file and
+	// must not hide the entries they removed from the rewrite.
+	job.snapshotCollections()
+
 	job.db.mu.Unlock()
 
 	return nil
+}
+
+// snapshotCollections records the positions of every live list, set and sorted
+// set entry that belongs to a pending file, plus the list TTL state, as of the
+// merge cut point. The caller must hold db.mu.
+func (job *mergeV2Job) snapshotCollections() {
+	if job.db.Index == nil {
+		return
+	}
+
+	pending := make(map[int64]struct{}, len(job.pending))
+	for _, fid := range job.pending {
+		pending[fid] = struct{}{}
+	}
+
+	job.collectionLivePos = make(map[mergeFilePos]struct{})
+	job.listLiveTTL = make(map[mergeListTTLKey]mergeListTTLVal)
+	now := uint64(time.Now().Unix())
+
+	recordPos := func(r *core.Record) {
+		if r == nil {
+			return
+		}
+		if _, ok := pending[r.FileID]; !ok {
+			return
+		}
+		job.collectionLivePos[mergeFilePos{fid: r.FileID, off: r.DataPos}] = struct{}{}
+	}
+
+	for bucketID, list := range job.db.Index.List.Idx {
+		for key, items := range list.Items {
+			ttl, hasTTL := list.TTL[key]
+			// Read-only expiry check: do not mutate the index while snapshotting.
+			if hasTTL && ttl > 0 && list.TimeStamp[key]+uint64(ttl) <= now {
+				continue
+			}
+			for _, r := range items.All() {
+				recordPos(r)
+			}
+			if hasTTL {
+				job.listLiveTTL[mergeListTTLKey{bucketID: bucketID, key: key}] = mergeListTTLVal{
+					ttl:       ttl,
+					timestamp: list.TimeStamp[key],
+				}
+			}
+		}
+	}
+
+	for _, set := range job.db.Index.Set.Idx {
+		for _, members := range set.M {
+			for _, r := range members {
+				recordPos(r)
+			}
+		}
+	}
+
+	for _, sortedSet := range job.db.Index.SortedSet.Idx {
+		for _, sl := range sortedSet.M {
+			for _, node := range sl.dict {
+				if node == nil {
+					continue
+				}
+				recordPos(node.record)
+			}
+		}
+	}
+
+	job.hasCollectionSnapshot = true
+}
+
+// isLiveAtCutPoint reports whether a collection entry was live when the merge
+// started. The snapshot is immutable once prepare() returns, so no lock is
+// needed. BTree entries must not use this check; they are idempotent and are
+// validated against the live index instead.
+func (job *mergeV2Job) isLiveAtCutPoint(entry *core.Entry, fid int64, off uint64) bool {
+	if entry.Meta.Ds == DataStructureList && entry.Meta.Flag == DataExpireListFlag {
+		v, ok := job.listLiveTTL[mergeListTTLKey{
+			bucketID: entry.Meta.BucketId,
+			key:      string(entry.Key),
+		}]
+		if !ok || v.timestamp != entry.Meta.Timestamp {
+			return false
+		}
+		t, err := strconv2.StrToInt64(string(entry.Value))
+		return err == nil && v.ttl == uint32(t)
+	}
+
+	_, ok := job.collectionLivePos[mergeFilePos{fid: fid, off: off}]
+	return ok
 }
 
 // finish cleans up the merge job.
@@ -415,10 +542,19 @@ func (job *mergeV2Job) rewriteFile(fid int64) error {
 			continue
 		}
 
-		// Check if entry is still pending merge (not overwritten by newer version)
-		job.db.mu.RLock()
-		pending := job.db.isPendingMergeEntry(entry, fid, uint64(entryOff))
-		job.db.mu.RUnlock()
+		// Check if entry is still pending merge (not overwritten by newer version).
+		// Collections are checked against the cut-point snapshot: their operations
+		// are not idempotent, so a concurrent pop/removal replayed from the new
+		// active file must find the entries it removed in the merge file. BTree
+		// entries are idempotent and keep checking the live index under the lock.
+		var pending bool
+		if job.hasCollectionSnapshot && !entry.IsBelongsToBTree() {
+			pending = job.isLiveAtCutPoint(entry, fid, uint64(entryOff))
+		} else {
+			job.db.mu.RLock()
+			pending = job.db.isPendingMergeEntry(entry, fid, uint64(entryOff))
+			job.db.mu.RUnlock()
+		}
 		if !pending {
 			continue
 		}
