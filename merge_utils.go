@@ -100,10 +100,10 @@ func purgeMergeFiles(dir string, keep map[int64]struct{}) error {
 				continue
 			}
 		}
-		if err := os.Remove(getDataPath(fid, dir)); err != nil && !os.IsNotExist(err) {
+		if err := mergeRemoveFile(getDataPath(fid, dir)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if err := os.Remove(getHintPath(fid, dir)); err != nil && !os.IsNotExist(err) {
+		if err := mergeRemoveFile(getHintPath(fid, dir)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}

@@ -41,7 +41,7 @@ func TestWriteMergeManifestPropagatesWriteAndRenameErrors(t *testing.T) {
 	}
 
 	manifest := &mergeManifest{Status: manifestStatusWriting}
-	if err := writeMergeManifest(dir, manifest); err == nil {
+	if _, err := writeMergeManifest(dir, manifest); err == nil {
 		t.Fatal("writeMergeManifest should fail when tmp path is not writable")
 	}
 
@@ -55,7 +55,7 @@ func TestWriteMergeManifestPropagatesWriteAndRenameErrors(t *testing.T) {
 		t.Fatalf("mkdir real manifest path: %v", err)
 	}
 
-	if err := writeMergeManifest(dir, manifest); err == nil {
+	if renamed, err := writeMergeManifest(dir, manifest); err == nil || renamed {
 		t.Fatal("writeMergeManifest should fail when rename target is a directory")
 	}
 }
