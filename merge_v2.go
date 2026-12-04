@@ -17,13 +17,21 @@ import (
 //
 // # Memory Efficiency Design
 //
-// This implementation prioritizes memory efficiency over runtime validation by eliminating
-// staleness checking during the commit phase. In large-scale merges (e.g., 10GB+ of data),
-// this design choice provides significant memory savings:
+// The commit phase keeps only minimal per-entry metadata instead of retaining the
+// rewritten entries themselves. In large-scale merges (e.g., 10GB+ of data), this
+// design choice provides significant memory savings:
 //
 //   - Previous approach: ~145 bytes per entry (with staleness metadata)
-//   - Current approach: ~50 bytes per entry (minimal metadata)
-//   - Savings: ~65% memory reduction for 10M entries (~1.4GB → ~500MB)
+//   - Current approach: ~66 bytes per entry (minimal metadata + source position)
+//
+// # Index Update Safety
+//
+// Each lookup entry remembers the source file ID and offset of the entry it was
+// copied from. At commit time an index record is repointed to the merge file only
+// when it still references that exact entry (see updateRecordLocationIfUnchanged).
+// The comparison is on file position, not timestamp, so a concurrent update is
+// never clobbered even when it carries an equal or older timestamp (same
+// millisecond/second clock resolution, clock skew, or PutWithTimestamp).
 //
 // # Correctness Guarantee via Index Rebuild
 //
@@ -61,10 +69,12 @@ type mergeV2Job struct {
 }
 
 // mergeLookupEntry tracks minimal information needed to update indexes at commit time.
-// We no longer store original file metadata for staleness checking - this reduces memory usage
-// significantly in large merges (from ~145 bytes/entry to ~50 bytes/entry + key length).
+// origFileID and origDataPos identify the exact entry version that was rewritten, so the
+// index is repointed only when it still references that version.
 type mergeLookupEntry struct {
 	hint         *HintEntry     // Hint entry containing key and location metadata
+	origFileID   int64          // File ID of the entry that was rewritten
+	origDataPos  uint64         // Offset of the rewritten entry in its source file
 	valueHash    uint32         // Hash of the value for Set/SortedSet duplicate detection
 	hasValueHash bool           // Indicates if valueHash is valid
 	collector    *HintCollector // Hint file collector for writing hints
@@ -426,7 +436,7 @@ func (job *mergeV2Job) rewriteFile(fid int64) error {
 			job.onRewriteEntry(entry)
 		}
 
-		if err := job.writeEntry(entry); err != nil {
+		if err := job.writeEntry(entry, fid, uint64(entryOff)); err != nil {
 			return fmt.Errorf("failed to write entry: %w", err)
 		}
 	}
@@ -436,7 +446,9 @@ func (job *mergeV2Job) rewriteFile(fid int64) error {
 
 // writeEntry writes an entry to the appropriate merge output file and creates the corresponding hint entry.
 // It also calculates value hashes for Set and SortedSet data structures to support duplicate detection.
-func (job *mergeV2Job) writeEntry(entry *core.Entry) error {
+// origFileID and origDataPos locate the source entry so that commit can repoint the index only if it
+// still references that entry.
+func (job *mergeV2Job) writeEntry(entry *core.Entry, origFileID int64, origDataPos uint64) error {
 	if entry == nil {
 		return fmt.Errorf("cannot write nil entry")
 	}
@@ -467,8 +479,10 @@ func (job *mergeV2Job) writeEntry(entry *core.Entry) error {
 	hint := newHintEntryFromEntry(entry, out.fileID, uint64(offset))
 
 	lookupEntry := &mergeLookupEntry{
-		hint:      hint,
-		collector: out.collector,
+		hint:        hint,
+		origFileID:  origFileID,
+		origDataPos: origDataPos,
+		collector:   out.collector,
 	}
 
 	// For Set and SortedSet, compute value hash to handle duplicate detection
@@ -600,28 +614,29 @@ func (out *mergeOutput) finalize() error {
 	return nil
 }
 
-// updateRecordWithHintIfNewer updates a record with hint data only if the hint is newer or same timestamp.
-// This prevents overwriting newer entries that were written after merge started.
-func updateRecordWithHintIfNewer(record *core.Record, hint *HintEntry) bool {
-	// Only update if our hint is newer or same timestamp (don't overwrite newer data)
-	if record.Timestamp <= hint.Timestamp {
-		record.FileID = hint.FileID
-		record.DataPos = hint.DataPos
-		record.Timestamp = hint.Timestamp
-		record.TTL = hint.TTL
-		record.ValueSize = hint.ValueSize
-		return true
+// updateRecordLocationIfUnchanged repoints a record at the merge copy of the entry it
+// references. The record is updated only when it still points at the exact source entry
+// that was rewritten; key, value, timestamp, TTL and size are identical between the two
+// copies, so only the location changes. If the record has moved since the rewrite, a
+// concurrent write replaced it and it must keep its newer location, no matter how the
+// timestamps compare.
+func updateRecordLocationIfUnchanged(record *core.Record, entry *mergeLookupEntry) bool {
+	if record.FileID != entry.origFileID || record.DataPos != entry.origDataPos {
+		return false
 	}
-	return false
+	record.FileID = entry.hint.FileID
+	record.DataPos = entry.hint.DataPos
+	return true
 }
 
 // applyLookup updates in-memory indexes with the merged entry's new location.
 // This ensures runtime correctness even if concurrent updates happened during merge.
 // The function handles all supported data structures: BTree, Set, List, and SortedSet.
 //
-// IMPORTANT: We check timestamps to avoid overwriting newer entries that were written
-// after the merge started. The initial check happens in rewriteFile, but the index mutex
-// is released before commit, so newer entries might exist in the index now.
+// A record is repointed only when it still references the exact entry that was rewritten.
+// Concurrent writes during the merge replace the index record with one that has a newer
+// location, and matching on that position (instead of comparing timestamps) keeps the
+// newer entry intact even when its timestamp is equal to or older than the merged one.
 func (job *mergeV2Job) applyLookup(entry *mergeLookupEntry) {
 	if entry == nil || entry.hint == nil {
 		return
@@ -632,16 +647,18 @@ func (job *mergeV2Job) applyLookup(entry *mergeLookupEntry) {
 
 	switch hint.Ds {
 	case DataStructureBTree:
-		// Update BTree index with new file location if hint is newer or same age
+		// Update BTree index with the new file location if the record is unchanged
 		bt, exist := job.db.Index.BTree.exist(bucketID)
 		if !exist {
 			return
 		}
-		record, ok := bt.Find(hint.Key)
+		// FindForVerification avoids the TTL expiration side effects of Find
+		// while commit holds db.mu; the position check below decides the update.
+		record, ok := bt.FindForVerification(hint.Key)
 		if !ok || record == nil {
 			return
 		}
-		updateRecordWithHintIfNewer(record, hint)
+		updateRecordLocationIfUnchanged(record, entry)
 
 	case DataStructureSet:
 		// Update Set index using value hash for duplicate detection
@@ -661,7 +678,7 @@ func (job *mergeV2Job) applyLookup(entry *mergeLookupEntry) {
 		if !ok || record == nil {
 			return
 		}
-		updateRecordWithHintIfNewer(record, hint)
+		updateRecordLocationIfUnchanged(record, entry)
 
 	case DataStructureList:
 		// Update List index entries (only push operations are merged)
@@ -686,7 +703,7 @@ func (job *mergeV2Job) applyLookup(entry *mergeLookupEntry) {
 		if !ok || record == nil {
 			return
 		}
-		updateRecordWithHintIfNewer(record, hint)
+		updateRecordLocationIfUnchanged(record, entry)
 
 	case DataStructureSortedSet:
 		// Update SortedSet index using both key and value hash
@@ -715,6 +732,6 @@ func (job *mergeV2Job) applyLookup(entry *mergeLookupEntry) {
 		if record == nil {
 			return
 		}
-		updateRecordWithHintIfNewer(record, hint)
+		updateRecordLocationIfUnchanged(record, entry)
 	}
 }

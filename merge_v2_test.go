@@ -697,7 +697,7 @@ func TestMergeV2WriteHintsCollectorFailure(t *testing.T) {
 	}
 
 	entry := createTestEntry(bucketID, key, value, DataDeleteFlag, Committed, Persistent, timestamp, 1, DataStructureBTree)
-	if err := job.writeEntry(entry); err != nil {
+	if err := job.writeEntry(entry, oldFileID, 123); err != nil {
 		t.Fatalf("writeEntry: %v", err)
 	}
 
@@ -1342,7 +1342,7 @@ func TestMergeV2WriteEntryHashesSetAndSortedSet(t *testing.T) {
 
 	setValue := []byte("set-value")
 	setEntry := createTestEntry(1, []byte("set-key"), setValue, DataSetFlag, Committed, Persistent, uint64(time.Now().Unix()), 1, DataStructureSet)
-	if err := job.writeEntry(setEntry); err != nil {
+	if err := job.writeEntry(setEntry, 0, 0); err != nil {
 		t.Fatalf("writeEntry set: %v", err)
 	}
 
@@ -1358,7 +1358,7 @@ func TestMergeV2WriteEntryHashesSetAndSortedSet(t *testing.T) {
 
 	sortedValue := []byte("sorted-value")
 	sortedEntry := createTestEntry(2, []byte("sorted-key"), sortedValue, DataZAddFlag, Committed, Persistent, uint64(time.Now().Unix()), 2, DataStructureSortedSet)
-	if err := job.writeEntry(sortedEntry); err != nil {
+	if err := job.writeEntry(sortedEntry, 0, 0); err != nil {
 		t.Fatalf("writeEntry sorted set: %v", err)
 	}
 
@@ -1441,6 +1441,8 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 			TTL:       5,
 			ValueSize: 9,
 		},
+		origFileID:   setRecord.FileID,
+		origDataPos:  setRecord.DataPos,
 		valueHash:    setHash.Sum32(),
 		hasValueHash: true,
 	})
@@ -1463,6 +1465,8 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 			TTL:       6,
 			ValueSize: 7,
 		},
+		origFileID:  listRecord.FileID,
+		origDataPos: listRecord.DataPos,
 	})
 
 	if listRecord.FileID != 200 || listRecord.DataPos != 2000 {
@@ -1482,6 +1486,8 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 			TTL:       7,
 			ValueSize: 13,
 		},
+		origFileID:   sortedRecord.FileID,
+		origDataPos:  sortedRecord.DataPos,
 		valueHash:    sortedHash.Sum32(),
 		hasValueHash: true,
 	})
@@ -2115,6 +2121,11 @@ func TestMergeV2RewriteFileSkipsCorruptedEntries(t *testing.T) {
 	if len(job.lookup) != 1 {
 		t.Fatalf("expected lookup entry for merged record")
 	}
+	lookup := job.lookup[0]
+	if lookup.origFileID != fid || lookup.origDataPos != uint64(goodOff) {
+		t.Fatalf("lookup source position = (%d,%d), want (%d,%d)",
+			lookup.origFileID, lookup.origDataPos, fid, goodOff)
+	}
 }
 
 func TestMergeV2AbortAggregatesCleanupErrors(t *testing.T) {
@@ -2448,6 +2459,8 @@ func TestMergeV2ApplyLookupIgnoresMissingTargets(t *testing.T) {
 		"zset key missing":       {hint: hint(zsetBucket, DataStructureSortedSet, []byte("other"+SeparatorForZSetKey+"1.5")), valueHash: zsetHash.Sum32(), hasValueHash: true},
 		"zset without hash":      {hint: hint(zsetBucket, DataStructureSortedSet, zsetKey)},
 		"zset member missing":    {hint: hint(zsetBucket, DataStructureSortedSet, zsetKey), valueHash: zsetHash.Sum32() + 1, hasValueHash: true},
+		// The record moved after the entry was rewritten (concurrent update).
+		"btree record moved": {hint: hint(btreeBucket, DataStructureBTree, btreeRecord.Key), origFileID: btreeRecord.FileID, origDataPos: btreeRecord.DataPos + 1},
 	}
 
 	job := &mergeV2Job{db: db}
@@ -2461,13 +2474,551 @@ func TestMergeV2ApplyLookupIgnoresMissingTargets(t *testing.T) {
 		}
 	}
 
-	// The same lookups pointing at existing entries do update them.
-	job.applyLookup(&mergeLookupEntry{hint: hint(btreeBucket, DataStructureBTree, btreeRecord.Key)})
-	job.applyLookup(&mergeLookupEntry{hint: listHint(listBucket, listKey, 1, DataRPushFlag)})
-	job.applyLookup(&mergeLookupEntry{hint: hint(zsetBucket, DataStructureSortedSet, zsetKey), valueHash: zsetHash.Sum32(), hasValueHash: true})
+	// The same lookups pointing at the unchanged entries do update them.
+	job.applyLookup(&mergeLookupEntry{hint: hint(btreeBucket, DataStructureBTree, btreeRecord.Key), origFileID: btreeRecord.FileID, origDataPos: btreeRecord.DataPos})
+	job.applyLookup(&mergeLookupEntry{hint: listHint(listBucket, listKey, 1, DataRPushFlag), origFileID: listRecord.FileID, origDataPos: listRecord.DataPos})
+	job.applyLookup(&mergeLookupEntry{hint: hint(zsetBucket, DataStructureSortedSet, zsetKey), origFileID: zsetRecord.FileID, origDataPos: zsetRecord.DataPos, valueHash: zsetHash.Sum32(), hasValueHash: true})
 	for _, r := range []*core.Record{btreeRecord, listRecord, zsetRecord} {
 		if r.FileID != 500 || r.DataPos != 5000 {
 			t.Fatalf("record not updated: %+v", r)
+		}
+	}
+}
+
+// fillUntilMultipleFiles calls fill until the database has at least two data
+// files, so that a merge has something to do.
+func fillUntilMultipleFiles(t *testing.T, db *DB, fill func()) {
+	t.Helper()
+	for attempts := 0; attempts < 10; attempts++ {
+		userIDs, _, err := enumerateDataFileIDs(db.opt.Dir)
+		if err != nil {
+			t.Fatalf("enumerate data files: %v", err)
+		}
+		if len(userIDs) >= 2 {
+			return
+		}
+		fill()
+	}
+	t.Fatal("expected multiple data files for merge test")
+}
+
+// driveMergeV2WithHook runs a complete merge job on db. onEntry is invoked
+// synchronously from rewriteFile for every rewritten entry, right after the
+// entry was validated against the index and before it is written to the merge
+// file: the window in which a concurrent writer can replace the index record.
+func driveMergeV2WithHook(t *testing.T, db *DB, onEntry func(entry *core.Entry)) {
+	t.Helper()
+
+	job := &mergeV2Job{db: db}
+	if err := job.prepare(); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer job.finish()
+	if err := job.enterWritingState(); err != nil {
+		t.Fatalf("enterWritingState: %v", err)
+	}
+	job.onRewriteEntry = onEntry
+	if err := job.rewrite(); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if err := job.writeHints(); err != nil {
+		t.Fatalf("writeHints: %v", err)
+	}
+	if err := job.finalizeOutputs(); err != nil {
+		t.Fatalf("finalizeOutputs: %v", err)
+	}
+	if err := job.commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := job.cleanupOldFiles(); err != nil {
+		t.Fatalf("cleanupOldFiles: %v", err)
+	}
+}
+
+// TestMergeV2ApplyLookupKeepsConcurrentBTreeUpdate updates the target key
+// during merge after the entry was already checked for rewriting, using
+// PutWithTimestamp with the merged entry's timestamp or an older one. Timestamp
+// comparisons cannot tell which value is newer here, so applyLookup must rely
+// on the source file position: the index record keeps its newer location and
+// reads keep returning the fresh value.
+func TestMergeV2ApplyLookupKeepsConcurrentBTreeUpdate(t *testing.T) {
+	modes := []struct {
+		name string
+		mode EntryIdxMode
+	}{
+		{"HintKeyAndRAMIdxMode", HintKeyAndRAMIdxMode},
+		{"HintKeyValAndRAMIdxMode", HintKeyValAndRAMIdxMode},
+	}
+	timestamps := []struct {
+		name string
+		diff uint64
+	}{
+		{"equal timestamp", 0},
+		{"older timestamp", 1},
+	}
+
+	for _, m := range modes {
+		for _, ts := range timestamps {
+			t.Run(m.name+"/"+ts.name, func(t *testing.T) {
+				dir := t.TempDir()
+				opts := DefaultOptions
+				opts.Dir = dir
+				opts.SegmentSize = 8 * 1024
+				opts.EnableMergeV2 = true
+				opts.RWMode = FileIO
+				opts.EntryIdxMode = m.mode
+				opts.HintKeyAndRAMIdxCacheSize = 0
+
+				db, err := Open(opts)
+				if err != nil {
+					t.Fatalf("open db: %v", err)
+				}
+				defer func() {
+					if db != nil {
+						_ = db.Close()
+					}
+				}()
+
+				bucket := "bucket"
+				targetKey := []byte("target")
+				initialValue := []byte("initial")
+				freshValue := []byte("fresh-value-written-during-merge")
+
+				if err := db.Update(func(tx *Tx) error {
+					return tx.NewBucket(DataStructureBTree, bucket)
+				}); err != nil {
+					t.Fatalf("create bucket: %v", err)
+				}
+
+				b, err := db.bucketMgr.GetBucket(DataStructureBTree, bucket)
+				if err != nil {
+					t.Fatalf("get bucket: %v", err)
+				}
+				bucketID := b.Id
+
+				if err := db.Update(func(tx *Tx) error {
+					return tx.Put(bucket, targetKey, initialValue, Persistent)
+				}); err != nil {
+					t.Fatalf("put initial value: %v", err)
+				}
+
+				fillerVal := bytes.Repeat([]byte("f"), 1024)
+				fillSeq := 0
+				fillUntilMultipleFiles(t, db, func() {
+					for i := 0; i < 16; i++ {
+						key := []byte(fmt.Sprintf("fill-%03d", fillSeq))
+						fillSeq++
+						if err := db.Update(func(tx *Tx) error {
+							return tx.Put(bucket, key, fillerVal, Persistent)
+						}); err != nil {
+							t.Fatalf("populate filler: %v", err)
+						}
+					}
+				})
+
+				var freshFileID int64
+				var freshDataPos uint64
+				driveMergeV2WithHook(t, db, func(entry *core.Entry) {
+					if entry.Meta.Ds != uint16(DataStructureBTree) || !bytes.Equal(entry.Key, targetKey) {
+						return
+					}
+					if err := db.Update(func(tx *Tx) error {
+						return tx.PutWithTimestamp(bucket, targetKey, freshValue, Persistent, entry.Meta.Timestamp-ts.diff)
+					}); err != nil {
+						t.Fatalf("concurrent PutWithTimestamp: %v", err)
+					}
+					bt, exist := db.Index.BTree.exist(bucketID)
+					if !exist {
+						t.Fatal("btree index missing after concurrent update")
+					}
+					record, ok := bt.FindForVerification(targetKey)
+					if !ok {
+						t.Fatal("target key missing after concurrent update")
+					}
+					freshFileID, freshDataPos = record.FileID, record.DataPos
+				})
+
+				bt, exist := db.Index.BTree.exist(bucketID)
+				if !exist {
+					t.Fatal("btree index missing after merge")
+				}
+				record, ok := bt.FindForVerification(targetKey)
+				if !ok {
+					t.Fatal("target key missing after merge")
+				}
+				if record.FileID != freshFileID || record.DataPos != freshDataPos {
+					t.Fatalf("applyLookup moved the concurrently updated record: got (%d,%d), want (%d,%d)",
+						record.FileID, record.DataPos, freshFileID, freshDataPos)
+				}
+				if IsMergeFile(record.FileID) {
+					t.Fatalf("record points at merge file %d after concurrent update", record.FileID)
+				}
+
+				if err := db.View(func(tx *Tx) error {
+					got, err := tx.Get(bucket, targetKey)
+					if err != nil {
+						return err
+					}
+					if !bytes.Equal(got, freshValue) {
+						return fmt.Errorf("expected fresh value, got %q", got)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("verify after merge: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestMergeV2ApplyLookupKeepsConcurrentZSetScoreUpdate changes a sorted set
+// member's score during merge within the same second as the merged entry, so
+// the formatted score in the key changes length ("...|10" -> "...|10.5").
+// applyLookup must not repoint the record at the stale copy: that would leave
+// the record key ("...|10.5") inconsistent with the stored entry ("...|10")
+// and make reads fail with ErrPayLoadSizeMismatch.
+func TestMergeV2ApplyLookupKeepsConcurrentZSetScoreUpdate(t *testing.T) {
+	dir := t.TempDir()
+	opts := DefaultOptions
+	opts.Dir = dir
+	opts.SegmentSize = 8 * 1024
+	opts.EnableMergeV2 = true
+	opts.RWMode = FileIO
+	opts.EntryIdxMode = HintKeyAndRAMIdxMode
+	opts.HintKeyAndRAMIdxCacheSize = 0
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	bucket := "zset-bucket"
+	userKey := []byte("member-key")
+	member := []byte("member")
+	staleEntryKey := []byte(string(userKey) + SeparatorForZSetKey + "10")
+	freshEntryKey := []byte(string(userKey) + SeparatorForZSetKey + "10.5")
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureSortedSet, bucket)
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.ZAdd(bucket, userKey, 10, member)
+	}); err != nil {
+		t.Fatalf("zadd initial member: %v", err)
+	}
+
+	fillerVal := bytes.Repeat([]byte("f"), 1024)
+	fillSeq := 0
+	fillUntilMultipleFiles(t, db, func() {
+		for i := 0; i < 16; i++ {
+			key := []byte(fmt.Sprintf("fill-%03d", fillSeq))
+			fillSeq++
+			if err := db.Update(func(tx *Tx) error {
+				return tx.ZAdd(bucket, key, float64(fillSeq), fillerVal)
+			}); err != nil {
+				t.Fatalf("populate filler: %v", err)
+			}
+		}
+	})
+
+	driveMergeV2WithHook(t, db, func(entry *core.Entry) {
+		if entry.Meta.Ds != uint16(DataStructureSortedSet) || !bytes.Equal(entry.Key, staleEntryKey) {
+			return
+		}
+		// Re-score the member within the same second, reusing the merged
+		// entry's timestamp so the update cannot be ordered by time.
+		if err := db.Update(func(tx *Tx) error {
+			return tx.put(bucket, freshEntryKey, member, Persistent, DataZAddFlag, entry.Meta.Timestamp, DataStructureSortedSet)
+		}); err != nil {
+			t.Fatalf("concurrent ZAdd: %v", err)
+		}
+	})
+
+	if err := db.View(func(tx *Tx) error {
+		score, err := tx.ZScore(bucket, userKey, member)
+		if err != nil {
+			return fmt.Errorf("ZScore after merge: %w", err)
+		}
+		if score != 10.5 {
+			return fmt.Errorf("ZScore after merge = %v, want 10.5", score)
+		}
+
+		members, err := tx.ZMembers(bucket, userKey)
+		if err != nil {
+			return fmt.Errorf("ZMembers after merge: %w", err)
+		}
+		if len(members) != 1 {
+			return fmt.Errorf("ZMembers after merge returned %d members, want 1", len(members))
+		}
+		for m := range members {
+			if !bytes.Equal(m.Value, member) || m.Score != 10.5 {
+				return fmt.Errorf("member = {%q, %v}, want {%q, 10.5}", m.Value, m.Score, member)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify after merge: %v", err)
+	}
+}
+
+// TestMergeV2ApplyLookupKeepsConcurrentSetUpdate re-adds the same set member
+// during merge with the merged entry's timestamp. applyLookup must not repoint
+// the member record at the stale copy: the record keeps the newer location.
+func TestMergeV2ApplyLookupKeepsConcurrentSetUpdate(t *testing.T) {
+	dir := t.TempDir()
+	opts := DefaultOptions
+	opts.Dir = dir
+	opts.SegmentSize = 8 * 1024
+	opts.EnableMergeV2 = true
+	opts.RWMode = FileIO
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	bucket := "set-bucket"
+	setKey := []byte("set-key")
+	member := []byte("member")
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureSet, bucket)
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.SAdd(bucket, setKey, member)
+	}); err != nil {
+		t.Fatalf("add initial member: %v", err)
+	}
+
+	fillerVal := bytes.Repeat([]byte("f"), 1024)
+	fillSeq := 0
+	fillUntilMultipleFiles(t, db, func() {
+		for i := 0; i < 16; i++ {
+			key := []byte(fmt.Sprintf("fill-%03d", fillSeq))
+			fillSeq++
+			if err := db.Update(func(tx *Tx) error {
+				return tx.SAdd(bucket, key, fillerVal)
+			}); err != nil {
+				t.Fatalf("populate filler: %v", err)
+			}
+		}
+	})
+
+	b, err := db.bucketMgr.GetBucket(DataStructureSet, bucket)
+	if err != nil {
+		t.Fatalf("get bucket: %v", err)
+	}
+	bucketID := b.Id
+	memberHash, err := utils.GetFnv32(member)
+	if err != nil {
+		t.Fatalf("hash member: %v", err)
+	}
+
+	var freshFileID int64
+	var freshDataPos uint64
+	driveMergeV2WithHook(t, db, func(entry *core.Entry) {
+		if entry.Meta.Ds != uint16(DataStructureSet) || !bytes.Equal(entry.Key, setKey) {
+			return
+		}
+		// Set writes use second precision; reuse the merged entry's timestamp
+		// so the re-add is indistinguishable from the merged entry by time.
+		if err := db.Update(func(tx *Tx) error {
+			return tx.put(bucket, setKey, member, Persistent, DataSetFlag, entry.Meta.Timestamp, DataStructureSet)
+		}); err != nil {
+			t.Fatalf("concurrent SAdd: %v", err)
+		}
+		setIdx, exist := db.Index.Set.exist(bucketID)
+		if !exist {
+			t.Fatal("set index missing after concurrent update")
+		}
+		record, ok := setIdx.M[string(setKey)][memberHash]
+		if !ok || record == nil {
+			t.Fatal("member missing after concurrent update")
+		}
+		freshFileID, freshDataPos = record.FileID, record.DataPos
+	})
+
+	setIdx, exist := db.Index.Set.exist(bucketID)
+	if !exist {
+		t.Fatal("set index missing after merge")
+	}
+	record, ok := setIdx.M[string(setKey)][memberHash]
+	if !ok || record == nil {
+		t.Fatal("member missing after merge")
+	}
+	if record.FileID != freshFileID || record.DataPos != freshDataPos {
+		t.Fatalf("applyLookup moved the concurrently updated member: got (%d,%d), want (%d,%d)",
+			record.FileID, record.DataPos, freshFileID, freshDataPos)
+	}
+	if IsMergeFile(record.FileID) {
+		t.Fatalf("member points at merge file %d after concurrent update", record.FileID)
+	}
+
+	if err := db.View(func(tx *Tx) error {
+		isMember, err := tx.SIsMember(bucket, setKey, member)
+		if err != nil {
+			return err
+		}
+		if !isMember {
+			return fmt.Errorf("member missing after merge")
+		}
+		members, err := tx.SMembers(bucket, setKey)
+		if err != nil {
+			return err
+		}
+		if len(members) != 1 {
+			return fmt.Errorf("SMembers returned %d members, want 1", len(members))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify after merge: %v", err)
+	}
+}
+
+// TestMergeV2ApplyLookupKeepsMovedRecord verifies that applyLookup only
+// repoints index records that still reference the exact entry the merge
+// copied. A record that moved to a newer entry (as a concurrent write during
+// merge does) keeps its location even when the merged hint carries an equal
+// timestamp. List items are covered here because no list operation repoints an
+// existing item, but the guard still has to hold for them.
+func TestMergeV2ApplyLookupKeepsMovedRecord(t *testing.T) {
+	clk := ttl.NewRealClock()
+	db := &DB{
+		opt: DefaultOptions,
+		bucketMgr: &BucketManager{
+			BucketInfoMapper: map[core.BucketId]*core.Bucket{},
+		},
+	}
+	db.Index = db.newIndex()
+	db.ttlService = ttl.NewService(clk, ttl.DefaultConfig(), db.handleExpiredKeys)
+
+	const (
+		btreeBucket = core.BucketId(1)
+		setBucket   = core.BucketId(2)
+		listBucket  = core.BucketId(3)
+		zsetBucket  = core.BucketId(4)
+	)
+	for _, b := range []struct {
+		id   core.BucketId
+		ds   core.DataStructure
+		name string
+	}{
+		{btreeBucket, DataStructureBTree, "btree"},
+		{setBucket, DataStructureSet, "set"},
+		{listBucket, DataStructureList, "list"},
+		{zsetBucket, DataStructureSortedSet, "zset"},
+	} {
+		db.bucketMgr.BucketInfoMapper[b.id] = &core.Bucket{Meta: &core.BucketMeta{}, Id: b.id, Ds: uint16(b.ds), Name: b.name}
+	}
+
+	const (
+		staleFileID   = int64(10)
+		staleDataPos  = uint64(100)
+		newFileID     = int64(20)
+		newDataPos    = uint64(2000)
+		mergedFileID  = int64(500)
+		mergedDataPos = uint64(5000)
+		timestamp     = uint64(7)
+	)
+
+	movedRecord := func(key, value []byte) *core.Record {
+		return &core.Record{Key: key, Value: value, FileID: newFileID, DataPos: newDataPos, Timestamp: timestamp, TTL: Persistent}
+	}
+
+	btRecord := movedRecord([]byte("kv-key"), []byte("v"))
+	db.Index.BTree.GetWithDefault(btreeBucket).InsertRecord(btRecord.Key, btRecord)
+
+	setRecord := movedRecord(nil, []byte("member"))
+	if err := db.Index.Set.GetWithDefault(setBucket).SAdd("set-key", [][]byte{setRecord.Value}, []*core.Record{setRecord}); err != nil {
+		t.Fatalf("SAdd: %v", err)
+	}
+	setHash, err := utils.GetFnv32(setRecord.Value)
+	if err != nil {
+		t.Fatalf("hash set member: %v", err)
+	}
+
+	listKey := []byte("list-key")
+	listRecord := movedRecord(nil, nil)
+	listIdx := db.Index.List.GetWithDefault(listBucket)
+	listIdx.Items[string(listKey)] = data.NewBTree(0) // bucketId 0 for test
+	listIdx.Items[string(listKey)].InsertRecord(utils.ConvertUint64ToBigEndianBytes(42), listRecord)
+
+	zsetValue := []byte("sorted-member")
+	zsetRecord := movedRecord(nil, zsetValue)
+	if err := db.Index.SortedSet.GetWithDefault(zsetBucket).ZAdd("zset-key", SCORE(1.5), zsetValue, zsetRecord); err != nil {
+		t.Fatalf("ZAdd: %v", err)
+	}
+	zsetHash, err := utils.GetFnv32(zsetValue)
+	if err != nil {
+		t.Fatalf("hash zset member: %v", err)
+	}
+
+	hint := func(bucket core.BucketId, ds core.DataStructure, key []byte, flag uint16) *HintEntry {
+		return &HintEntry{
+			BucketId:  uint64(bucket),
+			Key:       key,
+			Ds:        uint16(ds),
+			Flag:      flag,
+			FileID:    mergedFileID,
+			DataPos:   mergedDataPos,
+			Timestamp: timestamp,
+		}
+	}
+
+	job := &mergeV2Job{db: db}
+	job.applyLookup(&mergeLookupEntry{
+		hint:        hint(btreeBucket, DataStructureBTree, btRecord.Key, DataSetFlag),
+		origFileID:  staleFileID,
+		origDataPos: staleDataPos,
+	})
+	job.applyLookup(&mergeLookupEntry{
+		hint:         hint(setBucket, DataStructureSet, []byte("set-key"), DataSetFlag),
+		origFileID:   staleFileID,
+		origDataPos:  staleDataPos,
+		valueHash:    setHash,
+		hasValueHash: true,
+	})
+	job.applyLookup(&mergeLookupEntry{
+		hint:        hint(listBucket, DataStructureList, utils.EncodeListKey(listKey, 42), DataRPushFlag),
+		origFileID:  staleFileID,
+		origDataPos: staleDataPos,
+	})
+	job.applyLookup(&mergeLookupEntry{
+		hint:         hint(zsetBucket, DataStructureSortedSet, []byte("zset-key"+SeparatorForZSetKey+"1.5"), DataZAddFlag),
+		origFileID:   staleFileID,
+		origDataPos:  staleDataPos,
+		valueHash:    zsetHash,
+		hasValueHash: true,
+	})
+
+	for name, r := range map[string]*core.Record{
+		"btree": btRecord,
+		"set":   setRecord,
+		"list":  listRecord,
+		"zset":  zsetRecord,
+	} {
+		if r.FileID != newFileID || r.DataPos != newDataPos {
+			t.Fatalf("%s record moved by applyLookup: got (%d,%d), want (%d,%d)",
+				name, r.FileID, r.DataPos, newFileID, newDataPos)
+		}
+		if r.Timestamp != timestamp || r.TTL != Persistent {
+			t.Fatalf("%s record metadata changed by applyLookup: %+v", name, r)
 		}
 	}
 }
