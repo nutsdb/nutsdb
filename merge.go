@@ -287,59 +287,76 @@ func (db *DB) isPendingMergeEntry(entry *core.Entry, fid int64, off uint64) bool
 	case entry.IsBelongsToList():
 		return db.isPendingListEntry(entry, fid, off)
 	case entry.IsBelongsToSet():
-		return db.isPendingSetEntry(entry)
+		return db.isPendingSetEntry(entry, fid, off)
 	case entry.IsBelongsToSortSet():
-		return db.isPendingZSetEntry(entry)
+		return db.isPendingZSetEntry(entry, fid, off)
 	}
 	return false
 }
 
 // Hint reload leaves TxID zero, so the index position identifies the live entry.
+// This must stay read-only: mergeV2 calls it under db.mu.RLock(), and the BTree
+// index is not safe for concurrent reads and writes.
 func (db *DB) isPendingBtreeEntry(entry *core.Entry, fid int64, off uint64) bool {
 	idx, exist := db.Index.BTree.exist(entry.Meta.BucketId)
 	if !exist {
 		return false
 	}
 
-	r, ok := idx.Find(entry.Key)
-	if !ok {
+	r, ok := idx.FindForVerification(entry.Key)
+	if !ok || r == nil {
 		return false
 	}
 
 	if db.ttlService.IsExpired(r.TTL, r.Timestamp) {
-		idx.Delete(entry.Key)
 		return false
 	}
 
 	return r.FileID == fid && r.DataPos == off
 }
 
-func (db *DB) isPendingSetEntry(entry *core.Entry) bool {
+// Historical duplicates of a member stay in older files, so only the entry at
+// the position the index records for the member is live.
+func (db *DB) isPendingSetEntry(entry *core.Entry, fid int64, off uint64) bool {
 	setIdx, exist := db.Index.Set.exist(entry.Meta.BucketId)
 	if !exist {
 		return false
 	}
 
-	isMember, err := setIdx.SIsMember(string(entry.Key), entry.Value)
-	if err != nil || !isMember {
+	members, ok := setIdx.M[string(entry.Key)]
+	if !ok {
 		return false
 	}
 
-	return true
+	hash, err := utils.GetFnv32(entry.Value)
+	if err != nil {
+		return false
+	}
+
+	r, ok := members[hash]
+	return ok && r != nil && r.FileID == fid && r.DataPos == off
 }
 
-func (db *DB) isPendingZSetEntry(entry *core.Entry) bool {
+// Only the entry at the position the index records for the member is live;
+// older ZAdd duplicates stay in previous files.
+func (db *DB) isPendingZSetEntry(entry *core.Entry, fid int64, off uint64) bool {
 	key, score := splitStringFloat64Str(string(entry.Key), SeparatorForZSetKey)
 	sortedSetIdx, exist := db.Index.SortedSet.exist(entry.Meta.BucketId)
 	if !exist {
 		return false
 	}
-	s, err := sortedSetIdx.ZScore(key, entry.Value)
-	if err != nil || s != score {
+
+	sl, ok := sortedSetIdx.M[key]
+	if !ok {
 		return false
 	}
 
-	return true
+	node := sl.GetByValue(entry.Value)
+	if node == nil || node.record == nil {
+		return false
+	}
+
+	return float64(node.score) == score && node.record.FileID == fid && node.record.DataPos == off
 }
 
 func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool {
