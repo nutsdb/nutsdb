@@ -64,7 +64,7 @@ func TestMergeV2Manifest(t *testing.T) {
 			PendingOldFileIDs: []int64{0, 1, 2, 100, 101},
 		}
 
-		if err := writeMergeManifest(dir, manifest); err != nil {
+		if _, err := writeMergeManifest(dir, manifest); err != nil {
 			t.Fatalf("writeMergeManifest failed: %v", err)
 		}
 
@@ -714,7 +714,7 @@ func TestMergeV2FinalizeOutputsSuccess(t *testing.T) {
 		dataFile:  &DataFile{rwManager: mock},
 		collector: collector,
 	}
-	job := &mergeV2Job{outputs: []*mergeOutput{out}}
+	job := &mergeV2Job{db: &DB{opt: Options{Dir: t.TempDir()}}, outputs: []*mergeOutput{out}}
 
 	if err := job.finalizeOutputs(); err != nil {
 		t.Fatalf("finalizeOutputs: %v", err)
@@ -744,7 +744,7 @@ func TestMergeV2FinalizeOutputsFailure(t *testing.T) {
 		dataFile:  &DataFile{rwManager: mock},
 		collector: collector,
 	}
-	job := &mergeV2Job{outputs: []*mergeOutput{out}}
+	job := &mergeV2Job{db: &DB{opt: Options{Dir: t.TempDir()}}, outputs: []*mergeOutput{out}}
 
 	err := job.finalizeOutputs()
 	if err == nil {
@@ -1261,7 +1261,7 @@ func TestMergeV2CommitPhaseBlocking(t *testing.T) {
 				job.manifest.MergeSeqMax = job.outputs[len(job.outputs)-1].seq
 			}
 			job.manifest.Status = manifestStatusCommitted
-			if e := writeMergeManifest(job.db.opt.Dir, job.manifest); e != nil {
+			if _, e := writeMergeManifest(job.db.opt.Dir, job.manifest); e != nil {
 				err = e
 				return
 			}

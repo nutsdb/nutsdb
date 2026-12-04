@@ -80,6 +80,12 @@ type mergeV2Job struct {
 	hasCollectionSnapshot bool
 	collectionLivePos     map[mergeFilePos]struct{}
 	listLiveTTL           map[mergeListTTLKey]mergeListTTLVal
+
+	// committed is set as soon as the committed manifest has been renamed onto
+	// disk. From that point the merge must never be rolled back: recovery acts
+	// on the committed manifest by deleting the old files, so removing the
+	// merge files or the manifest would lose the data the manifest points at.
+	committed bool
 }
 
 // mergeFilePos identifies an entry by its location in a data file.
@@ -164,6 +170,13 @@ func (db *DB) mergeV2() error {
 
 	// Commit phase - mark the merge committed and update indexes
 	if err := job.commit(); err != nil {
+		if job.committed {
+			// The committed manifest is already on disk. Aborting here would
+			// delete the merge files it points at while the old files are
+			// still there, and recovery would then drop everything. Leave the
+			// files alone and let recovery finish the merge on the next open.
+			return err
+		}
 		return job.abort(err)
 	}
 	if mergeV2TestHookCommitted != nil {
@@ -353,7 +366,7 @@ func (job *mergeV2Job) enterWritingState() error {
 	}
 
 	// Write initial manifest to enable recovery
-	if err := writeMergeManifest(job.db.opt.Dir, job.manifest); err != nil {
+	if _, err := writeMergeManifest(job.db.opt.Dir, job.manifest); err != nil {
 		return err
 	}
 	return nil
@@ -385,6 +398,13 @@ func (job *mergeV2Job) finalizeOutputs() error {
 			return err
 		}
 	}
+	// The directory entries of the new merge files must be durable before the
+	// manifest says committed: recovery deletes the old files as soon as it
+	// sees a committed manifest, so a merge file whose name did not survive a
+	// power loss would take the data with it.
+	if err := mergeSyncDir(job.db.opt.Dir); err != nil {
+		return fmt.Errorf("sync merge output dir: %w", err)
+	}
 	return nil
 }
 
@@ -411,8 +431,9 @@ func (job *mergeV2Job) writeHints() error {
 // commit marks the merge committed in the manifest and then points the
 // in-memory indexes at the merge files. The merge outputs must already be
 // finalized: from the committed manifest on, recovery treats the old files as
-// replaced. The indexes are updated only once the manifest is written, so a
-// failed commit leaves them pointing at the old files that abort keeps.
+// replaced. The indexes are repointed as soon as the committed manifest is
+// renamed onto disk, so they never keep pointing at old files that recovery is
+// allowed to delete.
 func (job *mergeV2Job) commit() error {
 	job.db.mu.Lock()
 	defer job.db.mu.Unlock()
@@ -424,17 +445,25 @@ func (job *mergeV2Job) commit() error {
 		job.manifest.MergeSeqMax = job.outputs[len(job.outputs)-1].seq
 	}
 	job.manifest.Status = manifestStatusCommitted
-	if err := writeMergeManifest(job.db.opt.Dir, job.manifest); err != nil {
+	renamed, err := writeMergeManifest(job.db.opt.Dir, job.manifest)
+	job.committed = renamed
+	if !renamed {
 		return err
 	}
 
 	// Update in-memory indexes (for current runtime correctness)
-	// This ensures the database continues to work correctly after merge
+	// This ensures the database continues to work correctly after merge.
+	// It runs even when the directory sync after the rename failed: the
+	// committed manifest is on disk, so recovery may delete the old files
+	// while this process is still running.
 	for _, entry := range job.lookup {
 		if entry == nil {
 			continue
 		}
 		job.applyLookup(entry)
+	}
+	if err != nil {
+		return err
 	}
 
 	// Prepare list of old files for cleanup
@@ -454,15 +483,21 @@ func (job *mergeV2Job) cleanupOldFiles() error {
 	// Close and remove old data files
 	for _, path := range job.oldData {
 		_ = job.db.fm.fdm.CloseByPath(path)
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := mergeRemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	// Remove old hint files
 	for _, path := range job.oldHints {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := mergeRemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	// The unlinks must be durable before the manifest goes away: a manifest
+	// that is already gone while an old file is still there would let the old
+	// data come back on the next open.
+	if err := mergeSyncDir(job.db.opt.Dir); err != nil {
+		return fmt.Errorf("sync dir after removing old files: %w", err)
 	}
 	// Remove the merge manifest file
 	return removeMergeManifest(job.db.opt.Dir)
@@ -471,6 +506,12 @@ func (job *mergeV2Job) cleanupOldFiles() error {
 // abort cleans up all created files when a merge fails and returns the original error.
 // It ensures no partial merge state is left behind and combines any cleanup errors.
 func (job *mergeV2Job) abort(err error) error {
+	if job.committed {
+		// The committed manifest is already on disk: deleting the merge files
+		// or the manifest now would lose both the old and the new data.
+		return err
+	}
+
 	var errs []error
 
 	// Clean up all output files created during the failed merge
@@ -480,12 +521,12 @@ func (job *mergeV2Job) abort(err error) error {
 				errs = append(errs, fmt.Errorf("failed to finalize output %d: %w", out.seq, finalizeErr))
 			}
 			if out.dataPath != "" {
-				if removeErr := os.Remove(out.dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				if removeErr := mergeRemoveFile(out.dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 					errs = append(errs, fmt.Errorf("failed to remove data file %s: %w", out.dataPath, removeErr))
 				}
 			}
 			if out.hintPath != "" {
-				if removeErr := os.Remove(out.hintPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				if removeErr := mergeRemoveFile(out.hintPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 					errs = append(errs, fmt.Errorf("failed to remove hint file %s: %w", out.hintPath, removeErr))
 				}
 			}
@@ -680,10 +721,10 @@ func (job *mergeV2Job) newOutput() (*mergeOutput, error) {
 	hintPath := getMergeHintPath(job.db.opt.Dir, seq)
 
 	// Clean up any existing files from previous failed merges
-	if err := os.Remove(dataPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := mergeRemoveFile(dataPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to remove old data file %s: %w", dataPath, err)
 	}
-	if err := os.Remove(hintPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := mergeRemoveFile(hintPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to remove old hint file %s: %w", hintPath, err)
 	}
 
@@ -694,14 +735,13 @@ func (job *mergeV2Job) newOutput() (*mergeOutput, error) {
 	}
 
 	// Create hint file writer and collector if hint files are enabled
-	var hintWriter *HintFileWriter
 	var collector *HintCollector
 	if job.db.opt.EnableHintFile {
-		hintWriter = &HintFileWriter{}
-		if err := hintWriter.Create(hintPath); err != nil {
+		hintWriter, err := mergeNewHintWriter(hintPath)
+		if err != nil {
 			// If hint writer creation fails, clean up the created data file
 			_ = dataFile.Close()
-			_ = os.Remove(dataPath)
+			_ = mergeRemoveFile(dataPath)
 			return nil, fmt.Errorf("failed to create hint writer: %w", err)
 		}
 		collector = NewHintCollector(fileID, hintWriter, DefaultHintCollectorFlushEvery)
@@ -728,7 +768,9 @@ func (out *mergeOutput) finalize() error {
 
 	var errs []error
 
-	// Close hint collector and flush any pending hints
+	// Close hint collector and flush any pending hints. HintCollector.Close
+	// flushes and fsyncs the hint file before closing it, so the hints are
+	// durable once this returns.
 	if out.collector != nil {
 		if err := out.collector.Close(); err != nil && !errors.Is(err, errHintCollectorClosed) {
 			errs = append(errs, fmt.Errorf("failed to close hint collector: %w", err))
@@ -737,7 +779,7 @@ func (out *mergeOutput) finalize() error {
 
 	// Sync data file to ensure all writes are persisted to disk
 	if out.dataFile != nil {
-		if err := out.dataFile.Sync(); err != nil {
+		if err := mergeSyncDataFile(out.dataFile); err != nil {
 			errs = append(errs, fmt.Errorf("failed to sync data file: %w", err))
 		}
 		// Close the data file

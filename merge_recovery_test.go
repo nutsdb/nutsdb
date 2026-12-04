@@ -25,7 +25,8 @@ func TestRecoverMergeManifestWritingState(t *testing.T) {
 		PendingOldFileIDs: []int64{GetMergeFileID(1), 0},
 	}
 
-	require.NoError(t, writeMergeManifest(dir, manifest))
+	_, writeErr := writeMergeManifest(dir, manifest)
+	require.NoError(t, writeErr)
 	opts := DefaultOptions
 	opts.Dir = dir
 	db := &DB{opt: opts}
@@ -62,7 +63,8 @@ func TestRecoverMergeManifestCommittedState(t *testing.T) {
 		PendingOldFileIDs: []int64{0, 1},
 	}
 
-	require.NoError(t, writeMergeManifest(dir, manifest))
+	_, writeErr := writeMergeManifest(dir, manifest)
+	require.NoError(t, writeErr)
 	opts := DefaultOptions
 	opts.Dir = dir
 	db := &DB{opt: opts}
@@ -91,7 +93,8 @@ func TestRecoverMergeManifestUnknownStatus(t *testing.T) {
 		PendingOldFileIDs: []int64{0},
 	}
 
-	require.NoError(t, writeMergeManifest(dir, manifest))
+	_, writeErr := writeMergeManifest(dir, manifest)
+	require.NoError(t, writeErr)
 	opts := DefaultOptions
 	opts.Dir = dir
 	db := &DB{opt: opts}
@@ -113,7 +116,7 @@ func TestRecoverMergeManifestWritingStatus(t *testing.T) {
 		Status:            manifestStatusWriting,
 		PendingOldFileIDs: []int64{keepID, 0},
 	}
-	if err := writeMergeManifest(dir, manifest); err != nil {
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 
@@ -160,7 +163,7 @@ func TestRecoverMergeManifestCommittedStatus(t *testing.T) {
 		Status:            manifestStatusCommitted,
 		PendingOldFileIDs: []int64{0, 1},
 	}
-	if err := writeMergeManifest(dir, manifest); err != nil {
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 
@@ -183,7 +186,7 @@ func TestRecoverMergeManifestCommittedStatus(t *testing.T) {
 func TestRecoverMergeManifestUnknownStatusFails(t *testing.T) {
 	dir := t.TempDir()
 	manifest := &mergeManifest{Status: "unknown"}
-	if err := writeMergeManifest(dir, manifest); err != nil {
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 
