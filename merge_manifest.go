@@ -98,3 +98,13 @@ func removeMergeManifest(dir string) error {
 	}
 	return nil
 }
+
+// removeMergeManifestTemp drops a manifest temp file left behind by a crash
+// between writing the temp file and renaming it over the manifest.
+func removeMergeManifestTemp(dir string) error {
+	path := filepath.Join(dir, mergeManifestFileName+mergeManifestTempFileSuffix)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove merge manifest tmp: %w", err)
+	}
+	return nil
+}
