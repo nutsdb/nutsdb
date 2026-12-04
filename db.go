@@ -852,9 +852,11 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 			entry.WithValue(value)
 			record.WithValue(value)
 		} else if db.opt.EntryIdxMode == HintKeyAndRAMIdxMode {
-			// In HintKeyAndRAMIdxMode, for Set data structure, we also need to load the value
-			// because Set uses value hash as the key in its internal map structure
-			if hintEntry.Ds == DataStructureSet || hintEntry.Ds == DataStructureSortedSet {
+			// In HintKeyAndRAMIdxMode the value is still needed for Set and
+			// SortedSet (the member hash is the index key) and for list TTL
+			// records (the TTL is stored in the value, not in the metadata).
+			if hintEntry.Ds == DataStructureSet || hintEntry.Ds == DataStructureSortedSet ||
+				(hintEntry.Ds == DataStructureList && hintEntry.Flag == DataExpireListFlag) {
 				value, err := db.getValueByRecord(record)
 				if err != nil {
 					continue
@@ -887,6 +889,10 @@ func (db *DB) getRecordCount() (int64, error) {
 	for _, listItem := range db.Index.List.Idx {
 		for key := range listItem.Items {
 			curLen, err := listItem.Size(key)
+			if errors.Is(err, ErrListNotFound) {
+				// Size already removed the expired list from the index.
+				continue
+			}
 			if err != nil {
 				return res, err
 			}
@@ -1079,23 +1085,68 @@ func (db *DB) buildListIdx(record *core.Record, entry *core.Entry) error {
 		ttl := uint32(t)
 		l.TTL[string(key)] = ttl
 		l.TimeStamp[string(key)] = meta.Timestamp
-	case DataLPushFlag:
-		err = l.LPush(string(key), record)
-	case DataRPushFlag:
-		err = l.RPush(string(key), record)
-	case DataLRemFlag:
-		err = db.buildListLRemIdx(val, l, key)
-	case DataLPopFlag:
-		_, err = l.LPop(string(key))
-	case DataRPopFlag:
-		_, err = l.RPop(string(key))
-	case DataLTrimFlag:
-		newKey, start := splitStringIntStr(string(key), SeparatorForListKey)
-		end, _ := strconv2.StrToInt(string(val))
-		err = l.LTrim(newKey, start, end)
-	case DataLRemByIndex:
-		indexes, _ := utils.UnmarshalInts(val)
-		err = l.LRemByIndex(string(key), indexes)
+	case DataDeleteFlag:
+		// Clear the whole key so a list re-created later in the log starts
+		// fresh instead of inheriting stale TTL state.
+		listKey := string(key)
+		delete(l.Items, listKey)
+		delete(l.TTL, listKey)
+		delete(l.TimeStamp, listKey)
+		delete(l.Seq, listKey)
+	default:
+		// Replay is driven by the record's own timestamp, not by the wall
+		// clock at Open time: a record written while the list TTL was still
+		// valid must be applied even if the TTL has expired since, otherwise
+		// Open() fails or silently loses data. A push written after the TTL
+		// deadline re-creates the list and starts from clean state.
+		listKey, ok := listEntryUserKey(entry)
+		var (
+			ttl       uint32
+			timestamp uint64
+			restore   bool
+		)
+		if ok {
+			ttl, restore = l.TTL[listKey]
+			timestamp = l.TimeStamp[listKey]
+			if restore && ttl > 0 {
+				isPush := meta.Flag == DataLPushFlag || meta.Flag == DataRPushFlag
+				if isPush && meta.Timestamp >= timestamp+uint64(ttl) {
+					delete(l.Items, listKey)
+					delete(l.TTL, listKey)
+					delete(l.TimeStamp, listKey)
+					delete(l.Seq, listKey)
+					restore = false
+				} else {
+					// Hide the TTL so its expiry cannot fail the replay; it is
+					// restored below and expires the list lazily.
+					delete(l.TTL, listKey)
+					delete(l.TimeStamp, listKey)
+				}
+			}
+		}
+		switch meta.Flag {
+		case DataLPushFlag:
+			err = l.LPush(string(key), record)
+		case DataRPushFlag:
+			err = l.RPush(string(key), record)
+		case DataLRemFlag:
+			err = db.buildListLRemIdx(val, l, key)
+		case DataLPopFlag:
+			_, err = l.LPop(string(key))
+		case DataRPopFlag:
+			_, err = l.RPop(string(key))
+		case DataLTrimFlag:
+			newKey, start := splitStringIntStr(string(key), SeparatorForListKey)
+			end, _ := strconv2.StrToInt(string(val))
+			err = l.LTrim(newKey, start, end)
+		case DataLRemByIndex:
+			indexes, _ := utils.UnmarshalInts(val)
+			err = l.LRemByIndex(string(key), indexes)
+		}
+		if restore {
+			l.TTL[listKey] = ttl
+			l.TimeStamp[listKey] = timestamp
+		}
 	}
 
 	if err != nil {
@@ -1103,6 +1154,25 @@ func (db *DB) buildListIdx(record *core.Record, entry *core.Entry) error {
 	}
 
 	return nil
+}
+
+// listEntryUserKey returns the user-facing list key of a list entry. Push
+// records encode the key with a sequence prefix; LTrim records append the
+// start index to it.
+func listEntryUserKey(entry *core.Entry) (string, bool) {
+	switch entry.Meta.Flag {
+	case DataLPushFlag, DataRPushFlag:
+		if len(entry.Key) < 8 {
+			return "", false
+		}
+		userKey, _ := decodeListKey(entry.Key)
+		return string(userKey), true
+	case DataLTrimFlag:
+		key, _ := splitStringIntStr(string(entry.Key), SeparatorForListKey)
+		return key, true
+	default:
+		return string(entry.Key), true
+	}
 }
 
 func (db *DB) buildListLRemIdx(value []byte, l *data.List, key []byte) error {

@@ -3496,6 +3496,62 @@ type mergeV2CollectionReplayCase struct {
 	verify     func(t *testing.T, db *DB)
 }
 
+// runMergeV2Job executes a complete Merge V2 job on db. afterPrepare runs
+// after prepare() rotated the active file and before rewrite() scans the
+// pending files, so tests can deterministically commit "concurrent" writes to
+// the new active file at the merge cut point.
+func runMergeV2Job(t *testing.T, db *DB, afterPrepare func(t *testing.T, db *DB)) {
+	t.Helper()
+
+	job := &mergeV2Job{db: db}
+	if err := job.prepare(); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer job.finish()
+	if err := job.enterWritingState(); err != nil {
+		t.Fatalf("enterWritingState: %v", err)
+	}
+
+	if afterPrepare != nil {
+		afterPrepare(t, db)
+	}
+
+	if err := job.rewrite(); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if err := job.writeHints(); err != nil {
+		t.Fatalf("writeHints: %v", err)
+	}
+	if err := job.finalizeOutputs(); err != nil {
+		t.Fatalf("finalizeOutputs: %v", err)
+	}
+	if err := job.commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := job.cleanupOldFiles(); err != nil {
+		t.Fatalf("cleanupOldFiles: %v", err)
+	}
+}
+
+// seedMergeV2Fillers writes filler entries through add until the DB has at
+// least two data files, so a merge has something to do.
+func seedMergeV2Fillers(t *testing.T, db *DB, batch int, add func(tx *Tx, key, value []byte) error) {
+	t.Helper()
+
+	filler := bytes.Repeat([]byte("f"), 512)
+	seq := 0
+	fillUntilMultipleFiles(t, db, func() {
+		for i := 0; i < batch; i++ {
+			key := []byte(fmt.Sprintf("merge-fill-%03d", seq))
+			value := append(append([]byte{}, filler...), []byte(fmt.Sprintf("-%03d", seq))...)
+			seq++
+			if err := db.Update(func(tx *Tx) error { return add(tx, key, value) }); err != nil {
+				t.Fatalf("seed filler %d: %v", seq, err)
+			}
+		}
+	})
+}
+
 // testMergeV2CollectionReplay drives a merge up to the cut point, runs the
 // concurrent collection operations against the new active file, completes the
 // merge, and verifies the resulting state in memory and after a reopen. Both
@@ -3532,42 +3588,9 @@ func testMergeV2CollectionReplay(t *testing.T, c *mergeV2CollectionReplayCase) {
 			}
 			c.setup(t, db)
 
-			userIDs, _, err := enumerateDataFileIDs(dir)
-			if err != nil {
-				t.Fatalf("enumerate data files: %v", err)
-			}
-			if len(userIDs) < 2 {
-				t.Fatalf("expected at least 2 data files, got %d", len(userIDs))
-			}
-
-			job := &mergeV2Job{db: db}
-			if err := job.prepare(); err != nil {
-				t.Fatalf("prepare: %v", err)
-			}
-			defer job.finish()
-			if err := job.enterWritingState(); err != nil {
-				t.Fatalf("enterWritingState: %v", err)
-			}
-
-			// These operations are committed to the active file created by
-			// prepare(), i.e. after the merge cut point.
-			c.concurrent(t, db)
-
-			if err := job.rewrite(); err != nil {
-				t.Fatalf("rewrite: %v", err)
-			}
-			if err := job.writeHints(); err != nil {
-				t.Fatalf("writeHints: %v", err)
-			}
-			if err := job.finalizeOutputs(); err != nil {
-				t.Fatalf("finalizeOutputs: %v", err)
-			}
-			if err := job.commit(); err != nil {
-				t.Fatalf("commit: %v", err)
-			}
-			if err := job.cleanupOldFiles(); err != nil {
-				t.Fatalf("cleanupOldFiles: %v", err)
-			}
+			// The operations below are committed to the active file created
+			// by prepare(), i.e. after the merge cut point.
+			runMergeV2Job(t, db, c.concurrent)
 
 			c.verify(t, db)
 
@@ -3590,7 +3613,6 @@ func TestMergeV2CollectionSnapshotListReplay(t *testing.T) {
 	mainKey := []byte("list-target")
 	poppedKey := []byte("list-popped-empty")
 	singleKey := []byte("list-single")
-	fillerValue := bytes.Repeat([]byte("f"), 512)
 
 	c := &mergeV2CollectionReplayCase{
 		bucket: bucket,
@@ -3617,15 +3639,9 @@ func TestMergeV2CollectionSnapshotListReplay(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("set list TTL: %v", err)
 			}
-			for i := 0; i < 24; i++ {
-				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
-				key := []byte(fmt.Sprintf("list-fill-%02d", i))
-				if err := db.Update(func(tx *Tx) error {
-					return tx.RPush(bucket, key, filler)
-				}); err != nil {
-					t.Fatalf("seed filler %d: %v", i, err)
-				}
-			}
+			seedMergeV2Fillers(t, db, 16, func(tx *Tx, key, value []byte) error {
+				return tx.RPush(bucket, key, value)
+			})
 		},
 		concurrent: func(t *testing.T, db *DB) {
 			t.Helper()
@@ -3688,7 +3704,6 @@ func TestMergeV2CollectionSnapshotSortedSetReplay(t *testing.T) {
 	const bucket = "zset-bucket"
 	mainKey := []byte("zset-target")
 	emptiedKey := []byte("zset-emptied")
-	fillerValue := bytes.Repeat([]byte("v"), 512)
 
 	c := &mergeV2CollectionReplayCase{
 		bucket: bucket,
@@ -3713,14 +3728,9 @@ func TestMergeV2CollectionSnapshotSortedSetReplay(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("seed emptied sorted set: %v", err)
 			}
-			for i := 0; i < 24; i++ {
-				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
-				if err := db.Update(func(tx *Tx) error {
-					return tx.ZAdd(bucket, []byte(fmt.Sprintf("zset-fill-%02d", i)), float64(i), filler)
-				}); err != nil {
-					t.Fatalf("seed filler %d: %v", i, err)
-				}
-			}
+			seedMergeV2Fillers(t, db, 16, func(tx *Tx, key, value []byte) error {
+				return tx.ZAdd(bucket, key, 1, value)
+			})
 		},
 		concurrent: func(t *testing.T, db *DB) {
 			t.Helper()
@@ -3793,7 +3803,6 @@ func TestMergeV2CollectionSnapshotSetReplay(t *testing.T) {
 	const bucket = "set-bucket"
 	removedKey := []byte("set-removed")
 	singleKey := []byte("set-single")
-	fillerValue := bytes.Repeat([]byte("m"), 512)
 
 	c := &mergeV2CollectionReplayCase{
 		bucket: bucket,
@@ -3810,15 +3819,9 @@ func TestMergeV2CollectionSnapshotSetReplay(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("seed single-member set: %v", err)
 			}
-			for i := 0; i < 24; i++ {
-				filler := append(append([]byte{}, fillerValue...), []byte(fmt.Sprintf("-%02d", i))...)
-				key := []byte(fmt.Sprintf("set-fill-%02d", i))
-				if err := db.Update(func(tx *Tx) error {
-					return tx.SAdd(bucket, key, filler)
-				}); err != nil {
-					t.Fatalf("seed filler %d: %v", i, err)
-				}
-			}
+			seedMergeV2Fillers(t, db, 16, func(tx *Tx, key, value []byte) error {
+				return tx.SAdd(bucket, key, value)
+			})
 		},
 		concurrent: func(t *testing.T, db *DB) {
 			t.Helper()
@@ -3911,5 +3914,226 @@ func TestMergeV2BuildSetIdxIgnoresMissingSet(t *testing.T) {
 
 	if err := db.buildSetIdx(record, entry); err != nil {
 		t.Fatalf("buildSetIdx on absent set: %v", err)
+	}
+}
+
+// TestMergeV2ListTTLReplayAfterExpiry covers TTL'd list recovery through a
+// merge: records written while the TTL was valid must be replayed even if it
+// has expired since (Open() must not fail), a push after the TTL deadline
+// re-creates the list, and the expired list itself must be gone.
+func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
+	const bucket = "list-bucket"
+	expiredKey := []byte("expired-list")
+	recreatedKey := []byte("recreated-list")
+
+	cases := []struct {
+		name    string
+		hint    bool
+		idxMode EntryIdxMode
+	}{
+		{name: "no-hint", hint: false, idxMode: HintKeyValAndRAMIdxMode},
+		{name: "hint-value-mode", hint: true, idxMode: HintKeyValAndRAMIdxMode},
+		{name: "hint-key-only-mode", hint: true, idxMode: HintKeyAndRAMIdxMode},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.SegmentSize = 8 * 1024
+			opts.EnableMergeV2 = true
+			opts.EnableHintFile = tc.hint
+			opts.EntryIdxMode = tc.idxMode
+			opts.RWMode = FileIO
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() {
+				if db != nil {
+					_ = db.Close()
+				}
+			}()
+
+			if err := db.Update(func(tx *Tx) error {
+				return tx.NewBucket(DataStructureList, bucket)
+			}); err != nil {
+				t.Fatalf("create bucket: %v", err)
+			}
+
+			// A list that expires, with pushes written after its TTL record.
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, expiredKey, []byte("a"), []byte("b"))
+			}); err != nil {
+				t.Fatalf("seed expired list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.ExpireList(bucket, expiredKey, 1)
+			}); err != nil {
+				t.Fatalf("expire list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, expiredKey, []byte("c"))
+			}); err != nil {
+				t.Fatalf("push after TTL record: %v", err)
+			}
+
+			// A second list that expires, is cleaned up and re-created.
+			if err := db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, recreatedKey, []byte("old"))
+			}); err != nil {
+				t.Fatalf("seed recreated list: %v", err)
+			}
+			if err := db.Update(func(tx *Tx) error {
+				return tx.ExpireList(bucket, recreatedKey, 1)
+			}); err != nil {
+				t.Fatalf("expire recreated list: %v", err)
+			}
+
+			seedMergeV2Fillers(t, db, 16, func(tx *Tx, key, value []byte) error {
+				return tx.RPush(bucket, key, value)
+			})
+
+			runMergeV2Job(t, db, nil)
+
+			// Both lists are still alive right after the merge.
+			if err := db.View(func(tx *Tx) error {
+				if size, err := tx.LSize(bucket, expiredKey); err != nil || size != 3 {
+					return fmt.Errorf("expired list size = %d, err = %v; want 3", size, err)
+				}
+				if size, err := tx.LSize(bucket, recreatedKey); err != nil || size != 1 {
+					return fmt.Errorf("recreated list size = %d, err = %v; want 1", size, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify before expiry: %v", err)
+			}
+
+			// Let both TTLs lapse, then re-create the second list. The
+			// re-creation push lands in the active file.
+			time.Sleep(1500 * time.Millisecond)
+			if err := db.Update(func(tx *Tx) error {
+				_, _ = tx.LSize(bucket, recreatedKey) // clears the expired TTL so RPush starts fresh
+				return tx.RPush(bucket, recreatedKey, []byte("new"))
+			}); err != nil {
+				t.Fatalf("re-create list: %v", err)
+			}
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close db: %v", err)
+			}
+			db = nil
+
+			db, err = Open(opts)
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+
+			if err := db.View(func(tx *Tx) error {
+				if _, err := tx.LSize(bucket, expiredKey); !errors.Is(err, ErrListNotFound) {
+					return fmt.Errorf("expired list: LSize err = %v, want ErrListNotFound", err)
+				}
+				items, err := tx.LRange(bucket, recreatedKey, 0, -1)
+				if err != nil {
+					return fmt.Errorf("recreated list LRange: %w", err)
+				}
+				if len(items) != 1 || !bytes.Equal(items[0], []byte("new")) {
+					return fmt.Errorf("recreated list = %q, want [new]", items)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify after reopen: %v", err)
+			}
+		})
+	}
+}
+
+// TestListTTLRefreshAcrossReopen pushes to a list, refreshes its TTL and
+// reopens after the first TTL deadline has passed but before the refreshed one
+// has. Every push written while a TTL was valid must survive the replay. This
+// runs without a merge: a merge drops the stale TTL record, but a plain WAL
+// replay still sees it.
+func TestListTTLRefreshAcrossReopen(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("refreshed-list")
+
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SyncEnable = false
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureList, bucket)
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+	}); err != nil {
+		t.Fatalf("seed list: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		return tx.ExpireList(bucket, key, 1)
+	}); err != nil {
+		t.Fatalf("set first TTL: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("c"))
+	}); err != nil {
+		t.Fatalf("push under first TTL: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		return tx.ExpireList(bucket, key, 3600)
+	}); err != nil {
+		t.Fatalf("refresh TTL: %v", err)
+	}
+
+	// Reopen after the first deadline but inside the refreshed one.
+	time.Sleep(1500 * time.Millisecond)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db = nil
+
+	db, err = Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+
+	if err := db.View(func(tx *Tx) error {
+		items, err := tx.LRange(bucket, key, 0, -1)
+		if err != nil {
+			return fmt.Errorf("LRange: %w", err)
+		}
+		want := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+		if len(items) != len(want) {
+			return fmt.Errorf("items = %q, want %q", items, want)
+		}
+		for i := range want {
+			if !bytes.Equal(items[i], want[i]) {
+				return fmt.Errorf("items = %q, want %q", items, want)
+			}
+		}
+		ttl, err := tx.GetListTTL(bucket, key)
+		if err != nil {
+			return fmt.Errorf("GetListTTL: %w", err)
+		}
+		if ttl == 0 {
+			return fmt.Errorf("refreshed TTL was lost")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify after reopen: %v", err)
 	}
 }

@@ -367,6 +367,13 @@ func (job *mergeV2Job) rewrite() error {
 			return err
 		}
 	}
+
+	// Only rewriteFile reads the cut-point snapshot; release it before the
+	// hint/sync/commit phases so large collection indexes are not kept alive
+	// longer than the rewrite needs them.
+	job.collectionLivePos = nil
+	job.listLiveTTL = nil
+
 	return nil
 }
 
