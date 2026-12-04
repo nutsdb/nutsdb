@@ -584,7 +584,7 @@ func TestWatchManager_StartDistributor(t *testing.T) {
 		_ = wm.close()
 	})
 
-	t.Run("send max batch size messages at each subsriber", func(t *testing.T) {
+	t.Run("send max batch size messages at each subscriber", func(t *testing.T) {
 		wm := startDistributor(t)
 		defer func() { _ = wm.close() }()
 

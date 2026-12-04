@@ -115,7 +115,7 @@
 * [Bug Fix] MInInt function compatible with 32-bit operating systems (#208) @xujiajun
 * [Bug Fix] Index EOF issue#213 (#214) @xujiajun
 * [Perf] Optimize concurrent read performance (#205) @elliotchenzichang
-* [Perf] Use biobuf optimaze startspeed (#212) @elliotchenzichang
+* [Perf] Use biobuf optimize startspeed (#212) @elliotchenzichang
 * [New Feature] Support reverse iterator (EntryIdxMode: HintKeyAndRAMIdxMode and HintKeyValAndRAMIdxMode) (#202) @zeina1i
 * [New Feature] Add support for IterateBuckets regularized matching (#198) @Nailcui
 * [New Feature] list all key of bucket in memory mode (#206) @Nailcui
