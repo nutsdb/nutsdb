@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nutsdb/nutsdb/internal/core"
+	"github.com/nutsdb/nutsdb/internal/data"
 	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/xujiajun/utils/strconv2"
 )
@@ -359,10 +360,16 @@ func (db *DB) isPendingZSetEntry(entry *core.Entry, fid int64, off uint64) bool 
 	return float64(node.score) == score && node.record.FileID == fid && node.record.DataPos == off
 }
 
+func isListKeyExpiredReadOnly(list *data.List, key string, now uint64) bool {
+	ttl, hasTTL := list.TTL[key]
+	return hasTTL && ttl > 0 && list.TimeStamp[key]+uint64(ttl) <= now
+}
+
 func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool {
 	var userKeyStr string
 	var curSeq uint64
 	var userKey []byte
+	now := uint64(time.Now().Unix())
 
 	if entry.Meta.Flag == DataExpireListFlag {
 		userKeyStr = string(entry.Key)
@@ -375,7 +382,14 @@ func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool 
 			return false
 		}
 
-		t, _ := strconv2.StrToInt64(string(entry.Value))
+		if isListKeyExpiredReadOnly(list, userKeyStr, now) {
+			return false
+		}
+
+		t, err := strconv2.StrToInt64(string(entry.Value))
+		if err != nil || t < 0 || t > math.MaxUint32 {
+			return false
+		}
 		ttl := uint32(t)
 		if _, ok := list.TTL[userKeyStr]; !ok {
 			return false
@@ -389,6 +403,9 @@ func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool 
 	}
 
 	if entry.Meta.Flag == DataLPushFlag || entry.Meta.Flag == DataRPushFlag {
+		if len(entry.Key) < 8 {
+			return false
+		}
 		userKey, curSeq = decodeListKey(entry.Key)
 		userKeyStr = string(userKey)
 
@@ -398,6 +415,10 @@ func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool 
 		}
 
 		if _, ok := list.Items[userKeyStr]; !ok {
+			return false
+		}
+
+		if isListKeyExpiredReadOnly(list, userKeyStr, now) {
 			return false
 		}
 
