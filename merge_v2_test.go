@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -4643,5 +4644,196 @@ func TestMergeV2LeftoverCommittedManifest(t *testing.T) {
 		if manifest == nil || manifest.Status != "unknown" {
 			t.Fatalf("manifest should remain untouched on recovery error, got %+v", manifest)
 		}
+	})
+}
+
+func TestMergeV2MMapHintKeyOnlyReadAndRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("MMap RWMode tests are skipped on Windows")
+	}
+
+	const bucket = "mmap-bucket"
+	newOpts := func(dir string) Options {
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 8 * 1024
+		opts.RWMode = MMap
+		opts.EntryIdxMode = HintKeyAndRAMIdxMode
+		opts.HintKeyAndRAMIdxCacheSize = 0
+		opts.EnableMergeV2 = true
+		opts.EnableHintFile = true
+		opts.SyncEnable = true
+		return opts
+	}
+
+	seedData := func(t *testing.T, db *DB) (live map[string][]byte, deleted []string) {
+		t.Helper()
+		if err := db.Update(func(tx *Tx) error {
+			return tx.NewBucket(DataStructureBTree, bucket)
+		}); err != nil {
+			t.Fatalf("create bucket: %v", err)
+		}
+
+		live = make(map[string][]byte)
+		valPad := strings.Repeat("v", 256)
+		// Write enough keys across multiple segments with overwrites and deletes.
+		for i := 0; i < 80; i++ {
+			k := fmt.Sprintf("key-%03d", i)
+			v1 := []byte(fmt.Sprintf("val1-%03d-%s", i, valPad))
+			if err := db.Update(func(tx *Tx) error {
+				return tx.Put(bucket, []byte(k), v1, Persistent)
+			}); err != nil {
+				t.Fatalf("put v1 %s: %v", k, err)
+			}
+			live[k] = v1
+		}
+		for i := 0; i < 30; i++ {
+			k := fmt.Sprintf("key-%03d", i)
+			v2 := []byte(fmt.Sprintf("val2-%03d-%s", i, valPad))
+			if err := db.Update(func(tx *Tx) error {
+				return tx.Put(bucket, []byte(k), v2, Persistent)
+			}); err != nil {
+				t.Fatalf("put v2 %s: %v", k, err)
+			}
+			live[k] = v2
+		}
+		for i := 30; i < 50; i++ {
+			k := fmt.Sprintf("key-%03d", i)
+			if err := db.Update(func(tx *Tx) error {
+				return tx.Delete(bucket, []byte(k))
+			}); err != nil {
+				t.Fatalf("delete %s: %v", k, err)
+			}
+			delete(live, k)
+			deleted = append(deleted, k)
+		}
+		return live, deleted
+	}
+
+	verifyData := func(t *testing.T, db *DB, live map[string][]byte, deleted []string) {
+		t.Helper()
+		if err := db.View(func(tx *Tx) error {
+			for k, want := range live {
+				got, err := tx.Get(bucket, []byte(k))
+				if err != nil {
+					return fmt.Errorf("get %s: %w", k, err)
+				}
+				if !bytes.Equal(got, want) {
+					return fmt.Errorf("get %s mismatch", k)
+				}
+			}
+			for _, k := range deleted {
+				if _, err := tx.Get(bucket, []byte(k)); !errors.Is(err, ErrKeyNotFound) {
+					return fmt.Errorf("deleted key %s: err = %v, want ErrKeyNotFound", k, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify data: %v", err)
+		}
+	}
+
+	t.Run("merge_and_immediate_read", func(t *testing.T) {
+		opts := newOpts(t.TempDir())
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() {
+			if db != nil {
+				_ = db.Close()
+			}
+		}()
+
+		live, deleted := seedData(t, db)
+		if err := db.Merge(); err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+
+		for _, name := range []string{"merge_0.dat", "merge_0.hint"} {
+			if _, err := os.Stat(filepath.Join(opts.Dir, name)); err != nil {
+				t.Fatalf("expected %s after merge: %v", name, err)
+			}
+		}
+
+		// Immediate read hits merge_0.dat with HintKeyAndRAMIdxCacheSize=0; must not EBADF.
+		verifyData(t, db, live, deleted)
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		db = nil
+
+		db, err = Open(opts)
+		if err != nil {
+			t.Fatalf("reopen db: %v", err)
+		}
+		verifyData(t, db, live, deleted)
+	})
+
+	t.Run("abort_and_retry_reuse_merge_path", func(t *testing.T) {
+		opts := newOpts(t.TempDir())
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() {
+			if db != nil {
+				_ = db.Close()
+			}
+		}()
+
+		live, deleted := seedData(t, db)
+
+		origSyncDir := mergeSyncDir
+		t.Cleanup(func() {
+			mergeSyncDir = origSyncDir
+		})
+
+		failedOnce := false
+		merge0Path := filepath.Join(opts.Dir, "merge_0.dat")
+		mergeSyncDir = func(dir string) error {
+			// Inject failure in finalizeOutputs after out.finalize() closed merge_0.dat.
+			if !failedOnce {
+				if _, statErr := os.Stat(merge0Path); statErr == nil {
+					failedOnce = true
+					return errors.New("injected finalize dir sync error")
+				}
+			}
+			return origSyncDir(dir)
+		}
+
+		err = db.Merge()
+		if err == nil || !strings.Contains(err.Error(), "injected finalize dir sync error") {
+			t.Fatalf("expected injected finalize error, got %v", err)
+		}
+		if !failedOnce {
+			t.Fatal("expected failure injection to trigger after merge_0.dat creation")
+		}
+		if _, statErr := os.Stat(merge0Path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("aborted merge_0.dat should be removed, stat err = %v", statErr)
+		}
+
+		mergeSyncDir = origSyncDir
+		if err := db.Merge(); err != nil {
+			t.Fatalf("retry merge: %v", err)
+		}
+		if _, statErr := os.Stat(merge0Path); statErr != nil {
+			t.Fatalf("expected retried merge_0.dat: %v", statErr)
+		}
+
+		// Immediate read after retrying on the reused merge_0.dat path must not EBADF.
+		verifyData(t, db, live, deleted)
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		db = nil
+
+		db, err = Open(opts)
+		if err != nil {
+			t.Fatalf("reopen db: %v", err)
+		}
+		verifyData(t, db, live, deleted)
 	})
 }

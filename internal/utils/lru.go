@@ -123,6 +123,36 @@ func (c *LRUCache) Clear() {
 	c.m = make(map[any]*list.Element)
 }
 
+// Values returns a snapshot of every cached value, most recently used first.
+// The returned slice is detached from the cache, so callers can iterate it
+// while other goroutines keep mutating the cache.
+func (c *LRUCache) Values() []any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	values := make([]any, 0, c.l.Len())
+	for elem := c.l.Front(); elem != nil; elem = elem.Next() {
+		values = append(values, elem.Value.(*LruEntry).Value)
+	}
+	return values
+}
+
+// Drain removes every entry from the cache and returns their values, most
+// recently used first. Removal and collection happen under a single lock, so
+// no entry can be handed out twice or lost between the two steps.
+func (c *LRUCache) Drain() []any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	values := make([]any, 0, c.l.Len())
+	for elem := c.l.Front(); elem != nil; elem = elem.Next() {
+		values = append(values, elem.Value.(*LruEntry).Value)
+	}
+	c.l.Init()
+	c.m = make(map[any]*list.Element)
+	return values
+}
+
 // removeOldest removes the oldest entry from the cache.
 func (c *LRUCache) removeOldest() {
 	entry := c.l.Back()

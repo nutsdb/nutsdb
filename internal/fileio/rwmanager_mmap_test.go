@@ -342,6 +342,148 @@ func (s *rwMgrMMapTestSuite) TestRWManager_MMap_ReadAt_ConcurrentSameOffset() {
 	require.Equal(t, 1, mmManager.ReadCache.Len())
 }
 
+func (s *rwMgrMMapTestSuite) TestRWManager_MMap_Sync_FlushesWriteAtAndPropagatesError() {
+	t := s.T()
+	filePath := filepath.Join(t.TempDir(), "rw_mmap_sync_writeat")
+	fdm := fileio.NewFdm(1024, 0.5)
+
+	fd, err := fdm.GetFd(filePath)
+	require.NoError(t, err)
+	require.NoError(t, fileio.Truncate(filePath, 8*nutsdb.MB, fd, false))
+
+	mm := fileio.GetMMapRWManager(fd, filePath, fdm, 8*fileio.MB)
+	payload := []byte("sync-writeat-payload")
+	off := int64(64)
+	n, err := mm.WriteAt(payload, off)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+
+	require.NoError(t, mm.Sync())
+
+	fileContents, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	require.Equal(t, payload, fileContents[off:off+int64(len(payload))])
+
+	require.NoError(t, mm.Close())
+	require.Error(t, mm.Sync(), "Sync on a closed MMapRWManager must propagate fd sync error")
+}
+
+func (s *rwMgrMMapTestSuite) TestRWManager_MMap_Close_EvictsAndUnmaps() {
+	t := s.T()
+	filePath := filepath.Join(t.TempDir(), "rw_mmap_close_evict")
+	fdm := fileio.NewFdm(1024, 0.5)
+
+	fd1, err := fdm.GetFd(filePath)
+	require.NoError(t, err)
+	require.NoError(t, fileio.Truncate(filePath, 8*nutsdb.MB, fd1, false))
+
+	mm1 := fileio.GetMMapRWManager(fd1, filePath, fdm, 8*fileio.MB)
+	payload := []byte("mmap-close-evict-payload")
+	_, err = mm1.WriteAt(payload, 128)
+	require.NoError(t, err)
+	require.NoError(t, mm1.Sync())
+
+	buf := make([]byte, len(payload))
+	_, err = mm1.ReadAt(buf, 128)
+	require.NoError(t, err)
+	require.Equal(t, payload, buf)
+	require.Equal(t, 1, mm1.WriteCache.Len())
+	require.Equal(t, 1, mm1.ReadCache.Len())
+
+	require.NoError(t, mm1.Close())
+	require.Equal(t, 0, mm1.WriteCache.Len())
+	require.Equal(t, 0, mm1.ReadCache.Len())
+	require.Error(t, s.isFileDescriptorClosed(fd1.Fd()))
+
+	// Reopening the same path must produce a fresh MMapRWManager with a valid FD.
+	fd2, err := fdm.GetFd(filePath)
+	require.NoError(t, err)
+	defer func() { _ = fdm.Close() }()
+
+	mm2 := fileio.GetMMapRWManager(fd2, filePath, fdm, 8*fileio.MB)
+	require.NotSame(t, mm1, mm2)
+
+	buf2 := make([]byte, len(payload))
+	n, err := mm2.ReadAt(buf2, 128)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	require.Equal(t, payload, buf2)
+}
+
+func (s *rwMgrMMapTestSuite) TestRWManager_MMap_FdManagerCloseByPathAndCloseEvict() {
+	t := s.T()
+
+	t.Run("CloseByPath", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "rw_mmap_closebypath")
+		fdm := fileio.NewFdm(1024, 0.5)
+
+		fd1, err := fdm.GetFd(filePath)
+		require.NoError(t, err)
+		require.NoError(t, fileio.Truncate(filePath, 8*nutsdb.MB, fd1, false))
+
+		mm1 := fileio.GetMMapRWManager(fd1, filePath, fdm, 8*fileio.MB)
+		payload := []byte("close-by-path-payload")
+		_, err = mm1.WriteAt(payload, 256)
+		require.NoError(t, err)
+		require.NoError(t, mm1.Sync())
+
+		buf := make([]byte, len(payload))
+		_, err = mm1.ReadAt(buf, 256)
+		require.NoError(t, err)
+
+		require.NoError(t, fdm.CloseByPath(filePath))
+		require.Equal(t, 0, mm1.WriteCache.Len())
+		require.Equal(t, 0, mm1.ReadCache.Len())
+
+		fd2, err := fdm.GetFd(filePath)
+		require.NoError(t, err)
+		defer func() { _ = fdm.Close() }()
+
+		mm2 := fileio.GetMMapRWManager(fd2, filePath, fdm, 8*fileio.MB)
+		require.NotSame(t, mm1, mm2)
+
+		buf2 := make([]byte, len(payload))
+		_, err = mm2.ReadAt(buf2, 256)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf2)
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "rw_mmap_fdm_close")
+		fdm := fileio.NewFdm(1024, 0.5)
+
+		fd1, err := fdm.GetFd(filePath)
+		require.NoError(t, err)
+		require.NoError(t, fileio.Truncate(filePath, 8*nutsdb.MB, fd1, false))
+
+		mm1 := fileio.GetMMapRWManager(fd1, filePath, fdm, 8*fileio.MB)
+		payload := []byte("fdm-close-payload")
+		_, err = mm1.WriteAt(payload, 512)
+		require.NoError(t, err)
+		require.NoError(t, mm1.Sync())
+
+		buf := make([]byte, len(payload))
+		_, err = mm1.ReadAt(buf, 512)
+		require.NoError(t, err)
+
+		require.NoError(t, fdm.Close())
+		require.Equal(t, 0, mm1.WriteCache.Len())
+		require.Equal(t, 0, mm1.ReadCache.Len())
+
+		fd2, err := fdm.GetFd(filePath)
+		require.NoError(t, err)
+		defer func() { _ = fdm.Close() }()
+
+		mm2 := fileio.GetMMapRWManager(fd2, filePath, fdm, 8*fileio.MB)
+		require.NotSame(t, mm1, mm2)
+
+		buf2 := make([]byte, len(payload))
+		_, err = mm2.ReadAt(buf2, 512)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf2)
+	})
+}
+
 func TestRWMgrMMapMain(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip()

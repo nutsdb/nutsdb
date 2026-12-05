@@ -159,6 +159,102 @@ func TestLRUCache_GetOrAddZeroCap(t *testing.T) {
 	}
 }
 
+func TestLRUCache_Values(t *testing.T) {
+	c := NewLruCache(3)
+	if got := c.Values(); len(got) != 0 {
+		t.Fatalf("empty cache should return no values, got %v", got)
+	}
+
+	c.Add("A", 1)
+	c.Add("B", 2)
+	c.Add("C", 3)
+	// Reading B makes it the most recently used entry.
+	if got := c.Get("B"); got != 2 {
+		t.Fatalf("Get(B) = %v, want 2", got)
+	}
+
+	got := c.Values()
+	want := []any{2, 3, 1}
+	if len(got) != len(want) {
+		t.Fatalf("Values() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Values() = %v, want %v", got, want)
+		}
+	}
+
+	// The snapshot must be detached from the cache.
+	c.Add("D", 4)
+	c.Clear()
+	if len(got) != len(want) {
+		t.Fatalf("snapshot changed with the cache: %v", got)
+	}
+}
+
+func TestLRUCache_ValuesConcurrent(t *testing.T) {
+	c := NewLruCache(64)
+	const n = 32
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < n; i++ {
+			c.Add(i, i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < n; i++ {
+			for _, v := range c.Values() {
+				if _, ok := v.(int); !ok {
+					t.Errorf("Values() returned %T, want int", v)
+					return
+				}
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+}
+
+func TestLRUCache_Drain(t *testing.T) {
+	c := NewLruCache(3)
+	c.Add("A", 1)
+	c.Add("B", 2)
+
+	got := c.Drain()
+	want := []any{2, 1}
+	if len(got) != len(want) {
+		t.Fatalf("Drain() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Drain() = %v, want %v", got, want)
+		}
+	}
+
+	if c.Len() != 0 || c.l.Len() != 0 || len(c.m) != 0 {
+		t.Fatalf("cache not emptied: Len=%d list=%d map=%d", c.Len(), c.l.Len(), len(c.m))
+	}
+	if c.Get("A") != nil || c.Get("B") != nil {
+		t.Fatal("drained keys must not be readable anymore")
+	}
+
+	// A drained cache stays usable.
+	c.Add("C", 3)
+	if got := c.Get("C"); got != 3 {
+		t.Fatalf("Get(C) after Drain = %v, want 3", got)
+	}
+	if again := c.Drain(); len(again) != 1 || again[0] != 3 {
+		t.Fatalf("second Drain() = %v, want [3]", again)
+	}
+}
+
 func TestLRUCache_GetOrAddConcurrent(t *testing.T) {
 	c := NewLruCache(8)
 	const n = 32
