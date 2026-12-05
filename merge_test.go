@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/nutsdb/nutsdb/internal/testutils"
 	"github.com/nutsdb/nutsdb/internal/ttl"
 	"github.com/stretchr/testify/require"
@@ -1195,4 +1196,245 @@ func TestDB_MergeWithTTLScanner(t *testing.T) {
 		require.NoError(t, db.transactionMgr.WaitForActiveTxs(2*time.Second))
 		require.NoError(t, db.Close())
 	})
+}
+
+func TestIsPendingListEntrySkipsExpiredListReadOnly(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("expired-list")
+
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SyncEnable = false
+
+	db, err := Open(opts)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureList, bucket)
+	}))
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+	}))
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.ExpireList(bucket, key, 1)
+	}))
+
+	b, err := db.bucketMgr.GetBucket(DataStructureList, bucket)
+	require.NoError(t, err)
+
+	db.mu.Lock()
+	list, exist := db.Index.List.exist(b.Id)
+	require.True(t, exist)
+	// Force the list past its expiration without reading it (avoiding lazy deletion).
+	expiredTS := uint64(time.Now().Unix()) - 10
+	list.TimeStamp[string(key)] = expiredTS
+	items := list.Items[string(key)]
+	require.NotNil(t, items)
+	records := items.All()
+	require.Len(t, records, 2)
+	rec := records[0]
+	seqBefore := list.Seq[string(key)]
+	db.mu.Unlock()
+
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	pushEntry := &core.Entry{
+		Key: rec.Key,
+		Meta: &core.MetaData{
+			BucketId:  b.Id,
+			Flag:      DataRPushFlag,
+			Ds:        DataStructureList,
+			Timestamp: rec.Timestamp,
+		},
+	}
+	require.False(t, db.isPendingListEntry(pushEntry, rec.FileID, rec.DataPos))
+
+	expireEntry := &core.Entry{
+		Key:   key,
+		Value: []byte("1"),
+		Meta: &core.MetaData{
+			BucketId:  b.Id,
+			Flag:      DataExpireListFlag,
+			Ds:        DataStructureList,
+			Timestamp: expiredTS,
+		},
+	}
+	require.False(t, db.isPendingListEntry(expireEntry, rec.FileID, rec.DataPos))
+
+	// Read-only invariant: index maps must remain untouched under RLock.
+	require.Contains(t, list.Items, string(key))
+	require.Equal(t, 2, list.Items[string(key)].Count())
+	require.Equal(t, uint32(1), list.TTL[string(key)])
+	require.Equal(t, expiredTS, list.TimeStamp[string(key)])
+	require.Same(t, seqBefore, list.Seq[string(key)])
+
+	// Malformed inputs must return false without panicking.
+	malformedTTL := &core.Entry{
+		Key:   key,
+		Value: []byte("not-a-number"),
+		Meta: &core.MetaData{
+			BucketId:  b.Id,
+			Flag:      DataExpireListFlag,
+			Ds:        DataStructureList,
+			Timestamp: expiredTS,
+		},
+	}
+	require.False(t, db.isPendingListEntry(malformedTTL, rec.FileID, rec.DataPos))
+
+	negativeTTL := &core.Entry{
+		Key:   key,
+		Value: []byte("-1"),
+		Meta: &core.MetaData{
+			BucketId:  b.Id,
+			Flag:      DataExpireListFlag,
+			Ds:        DataStructureList,
+			Timestamp: expiredTS,
+		},
+	}
+	require.False(t, db.isPendingListEntry(negativeTTL, rec.FileID, rec.DataPos))
+
+	shortPushKey := &core.Entry{
+		Key: []byte("short"),
+		Meta: &core.MetaData{
+			BucketId: b.Id,
+			Flag:     DataRPushFlag,
+			Ds:       DataStructureList,
+		},
+	}
+	require.False(t, db.isPendingListEntry(shortPushKey, rec.FileID, rec.DataPos))
+}
+
+func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("expired-list")
+
+	cases := []struct {
+		name    string
+		hint    bool
+		idxMode EntryIdxMode
+	}{
+		{name: "no-hint", hint: false, idxMode: HintKeyValAndRAMIdxMode},
+		{name: "hint-key-only", hint: true, idxMode: HintKeyAndRAMIdxMode},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.SegmentSize = 8 * 1024
+			opts.EnableMergeV2 = false
+			opts.EnableHintFile = tc.hint
+			opts.EntryIdxMode = tc.idxMode
+			opts.RWMode = FileIO
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			require.NoError(t, err)
+			defer func() {
+				if db != nil {
+					_ = db.Close()
+				}
+			}()
+
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.NewBucket(DataStructureList, bucket)
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.ExpireList(bucket, key, 2)
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, key, []byte("c"))
+			}))
+
+			seedMergeV2Fillers(t, db, 16, func(tx *Tx, k, v []byte) error {
+				return tx.RPush(bucket, k, v)
+			})
+
+			// Let the list expire without accessing it before Merge V1 runs.
+			time.Sleep(2500 * time.Millisecond)
+
+			require.NoError(t, db.Merge())
+
+			require.NoError(t, db.View(func(tx *Tx) error {
+				_, err := tx.LSize(bucket, key)
+				require.ErrorIs(t, err, ErrListNotFound)
+				return nil
+			}))
+
+			require.NoError(t, db.Close())
+			db = nil
+
+			db, err = Open(opts)
+			require.NoError(t, err)
+
+			require.NoError(t, db.View(func(tx *Tx) error {
+				_, err := tx.LSize(bucket, key)
+				require.ErrorIs(t, err, ErrListNotFound)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestMergeV1LiveListTTLPreserved(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("live-list")
+
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SegmentSize = 8 * 1024
+	opts.EnableMergeV2 = false
+	opts.EnableHintFile = true
+	opts.EntryIdxMode = HintKeyAndRAMIdxMode
+	opts.RWMode = FileIO
+	opts.SyncEnable = false
+
+	db, err := Open(opts)
+	require.NoError(t, err)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureList, bucket)
+	}))
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+	}))
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.ExpireList(bucket, key, 3600)
+	}))
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("c"))
+	}))
+
+	seedMergeV2Fillers(t, db, 16, func(tx *Tx, k, v []byte) error {
+		return tx.RPush(bucket, k, v)
+	})
+
+	require.NoError(t, db.Merge())
+
+	require.NoError(t, db.Close())
+	db = nil
+
+	db, err = Open(opts)
+	require.NoError(t, err)
+
+	require.NoError(t, db.View(func(tx *Tx) error {
+		items, err := tx.LRange(bucket, key, 0, -1)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c")}, items)
+
+		ttl, err := tx.GetListTTL(bucket, key)
+		require.NoError(t, err)
+		require.Greater(t, ttl, uint32(0))
+		return nil
+	}))
 }
