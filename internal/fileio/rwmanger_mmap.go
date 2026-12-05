@@ -17,6 +17,7 @@ package fileio
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 
@@ -41,24 +42,53 @@ var (
 )
 
 func GetMMapRWManager(fd *os.File, path string, fdm *FdManager, segmentSize int64) *MMapRWManager {
+	cleanPath := filepath.Clean(path)
+
 	mmapRWManagerInstancesLock.Lock()
-	defer mmapRWManagerInstancesLock.Unlock()
-	mm, ok := mmapRWManagerInstances[path]
-	if ok {
-		return mm
+	cached, ok := mmapRWManagerInstances[cleanPath]
+	if ok && cached.Fd == fd && cached.Fdm == fdm {
+		mmapRWManagerInstancesLock.Unlock()
+		return cached
 	}
-	mm = &MMapRWManager{
+
+	mm := &MMapRWManager{
 		Fd:          fd,
-		Path:        path,
+		Path:        cleanPath,
 		Fdm:         fdm,
 		SegmentSize: segmentSize,
 		ReadCache:   utils.NewLruCache(mmapLRUCacheCapacity),
 		WriteCache:  utils.NewLruCache(mmapLRUCacheCapacity),
 	}
+	mmapRWManagerInstances[cleanPath] = mm
+	mmapRWManagerInstancesLock.Unlock()
 
-	mmapRWManagerInstances[path] = mm
 	return mm
+}
 
+// takeMMapRWManager removes the MMapRWManager cached for cleanPath when it
+// belongs to fdm, and returns it so the caller can unmap it without holding
+// any lock. It returns nil when there is nothing to evict.
+//
+// Callers must not hold fdm.lock when they unmap the returned manager: the
+// lock order is fdm.lock -> mmapRWManagerInstancesLock, never the reverse.
+func takeMMapRWManager(fdm *FdManager, cleanPath string) *MMapRWManager {
+	mmapRWManagerInstancesLock.Lock()
+	defer mmapRWManagerInstancesLock.Unlock()
+
+	mm, ok := mmapRWManagerInstances[cleanPath]
+	if !ok || mm.Fdm != fdm {
+		return nil
+	}
+	delete(mmapRWManagerInstances, cleanPath)
+	return mm
+}
+
+// unmapMMapRWManagers unmaps the caches of managers evicted from the instances
+// map. It must run without mmapRWManagerInstancesLock and fdm.lock held.
+func unmapMMapRWManagers(mms []*MMapRWManager) {
+	for _, mm := range mms {
+		mm.unmapCaches()
+	}
 }
 
 // MMapRWManager represents the RWManager which using mmap.
@@ -89,6 +119,10 @@ func (mm *MMapRWManager) WriteAt(b []byte, off int64) (n int, err error) {
 			return n, err
 		}
 		data.mut.Lock()
+		if data.closed {
+			data.mut.Unlock()
+			return n, ErrUnmappedMemory
+		}
 		n += copy(data.data[diff:MmapBlockSize], b[n:])
 		data.mut.Unlock()
 		diff = 0
@@ -111,6 +145,10 @@ func (mm *MMapRWManager) ReadAt(b []byte, off int64) (n int, err error) {
 			return n, err
 		}
 		data.mut.RLock()
+		if data.closed {
+			data.mut.RUnlock()
+			return n, ErrUnmappedMemory
+		}
 		n += copy(b[n:], data.data[diff:MmapBlockSize])
 		data.mut.RUnlock()
 		diff = 0
@@ -118,9 +156,32 @@ func (mm *MMapRWManager) ReadAt(b []byte, off int64) (n int, err error) {
 	return n, err
 }
 
-// Sync synchronizes the mapping's contents to the file's contents on disk.
+// Sync flushes every dirty mapped region of the write cache and then syncs the
+// underlying file, so a Sync that returns nil means the bytes reached stable
+// storage.
 func (mm *MMapRWManager) Sync() (err error) {
-	return nil
+	if mm.WriteCache != nil {
+		for _, item := range mm.WriteCache.Values() {
+			md, ok := item.(*mmapData)
+			if !ok {
+				continue
+			}
+			md.mut.Lock()
+			var flushErr error
+			if !md.closed {
+				flushErr = md.data.Flush()
+			}
+			md.mut.Unlock()
+			if flushErr != nil {
+				return flushErr
+			}
+		}
+	}
+
+	if mm.Fd == nil {
+		return nil
+	}
+	return mm.Fd.Sync()
 }
 
 // Release deletes the memory mapped region, flushes any remaining changes
@@ -128,8 +189,11 @@ func (mm *MMapRWManager) Release() (err error) {
 	mm.Fdm.ReduceUsing(mm.Path)
 
 	// Remove from global instances map to prevent reuse with stale FdManager
+	cleanPath := filepath.Clean(mm.Path)
 	mmapRWManagerInstancesLock.Lock()
-	delete(mmapRWManagerInstances, mm.Path)
+	if cached, ok := mmapRWManagerInstances[cleanPath]; ok && cached == mm {
+		delete(mmapRWManagerInstances, cleanPath)
+	}
 	mmapRWManagerInstancesLock.Unlock()
 
 	return nil
@@ -139,9 +203,52 @@ func (mm *MMapRWManager) Size() int64 {
 	return mm.SegmentSize
 }
 
-// Close will remove the cache in the fdm of the specified path, and call the close method of the os of the file
+// Close unmaps every region this manager still holds, drops it from the global
+// instances map and then closes the cached file descriptor. The manager must
+// not be reachable anymore once its descriptor is gone, otherwise a later
+// lookup would hand out a manager that maps a closed file.
 func (mm *MMapRWManager) Close() (err error) {
+	cleanPath := filepath.Clean(mm.Path)
+	mmapRWManagerInstancesLock.Lock()
+	if cached, ok := mmapRWManagerInstances[cleanPath]; ok && cached == mm {
+		delete(mmapRWManagerInstances, cleanPath)
+	}
+	mmapRWManagerInstancesLock.Unlock()
+
+	mm.unmapCaches()
+
 	return mm.Fdm.CloseByPath(mm.Path)
+}
+
+// unmapCaches drains the read and write caches and unmaps every region they
+// held. It must be called without mmapRWManagerInstancesLock or fdm.lock held:
+// unmapping flushes dirty pages and can be slow.
+func (mm *MMapRWManager) unmapCaches() {
+	for _, cache := range []*utils.LRUCache{mm.ReadCache, mm.WriteCache} {
+		if cache == nil {
+			continue
+		}
+		for _, item := range cache.Drain() {
+			md, ok := item.(*mmapData)
+			if !ok {
+				continue
+			}
+			// Clear the finalizer first so Close and the finalizer cannot both
+			// Unmap. Holding md.mut keeps an in-flight ReadAt/WriteAt from
+			// touching the region while it goes away. A failed Unmap restores
+			// the finalizer so a later GC can retry.
+			runtime.SetFinalizer(md, nil)
+			md.mut.Lock()
+			unmapErr := md.Close()
+			if unmapErr == nil {
+				md.closed = true
+			}
+			md.mut.Unlock()
+			if unmapErr != nil {
+				runtime.SetFinalizer(md, (*mmapData).Close)
+			}
+		}
+	}
 }
 
 func (mm *MMapRWManager) alignedOffset(offset int64) int64 {
@@ -188,6 +295,7 @@ type mmapData struct {
 	data   mmap.MMap
 	offset int64
 	mut    sync.RWMutex
+	closed bool
 }
 
 func newMMapData(fd *os.File, offset int64, prot int) (md *mmapData, err error) {
