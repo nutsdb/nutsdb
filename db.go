@@ -247,8 +247,14 @@ func (db *DB) Backup(dir string) error {
 
 // BackupTarGZ Backup copy the database to writer.
 func (db *DB) BackupTarGZ(w io.Writer) error {
+	// The directory lock file is held open by this DB (and locked on Windows),
+	// so it must not be archived; reading it fails with a lock error there.
+	lockPath := filepath.Join(db.opt.Dir, FLockName)
+	skipLock := func(path string) bool {
+		return filepath.Clean(path) == filepath.Clean(lockPath)
+	}
 	return db.View(func(tx *Tx) error {
-		return utils.TarGZCompress(w, db.opt.Dir)
+		return utils.TarGZCompressFilter(w, db.opt.Dir, skipLock)
 	})
 }
 

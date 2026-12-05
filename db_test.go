@@ -15,11 +15,14 @@
 package nutsdb
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/rand"
@@ -897,6 +900,29 @@ func TestDB_BackupTarGZ(t *testing.T) {
 		f, err := os.Create(backUpFile)
 		require.NoError(t, err)
 		require.NoError(t, db.BackupTarGZ(f))
+	})
+}
+
+// TestDB_BackupTarGZ_SkipsLockFile ensures the archive does not contain the
+// directory lock file, which is held open (and locked on Windows) by the DB.
+func TestDB_BackupTarGZ_SkipsLockFile(t *testing.T) {
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		var buf bytes.Buffer
+		require.NoError(t, db.BackupTarGZ(&buf))
+
+		gz, err := gzip.NewReader(&buf)
+		require.NoError(t, err)
+		tr := tar.NewReader(gz)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			if filepath.Base(hdr.Name) == FLockName {
+				t.Errorf("backup archive contains lock file entry: %s", hdr.Name)
+			}
+		}
 	})
 }
 
