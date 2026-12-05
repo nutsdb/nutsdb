@@ -213,3 +213,32 @@ func TestFileManager1(t *testing.T) {
 		_ = os.Remove(filePath)
 	}()
 }
+
+func TestDataFile_ReadEntry_InvalidBounds(t *testing.T) {
+	const segSize = 512
+	fm := NewFileManager(FileIO, 16, 0.5, segSize)
+	defer func() { _ = fm.Close() }()
+
+	p := filepath.Join(t.TempDir(), "bounds.dat")
+	df, err := fm.GetDataFile(p, segSize)
+	assert.NoError(t, err)
+	defer func() { _ = df.Release() }()
+
+	_, err = df.WriteAt(entry.Encode(), 0)
+	assert.NoError(t, err)
+
+	for _, tc := range []struct {
+		off         int
+		payloadSize int64
+	}{
+		{-1, 10},
+		{0, -1},
+		{segSize, 10},
+		{segSize + 100, 10},
+		{0, segSize},
+	} {
+		got, err := df.ReadEntry(tc.off, tc.payloadSize)
+		assert.Nil(t, got)
+		assert.ErrorIs(t, err, ErrIndexOutOfBound)
+	}
+}

@@ -15,7 +15,9 @@
 package nutsdb
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +25,8 @@ import (
 	"time"
 
 	"github.com/nutsdb/nutsdb/internal/testutils"
+	"github.com/nutsdb/nutsdb/internal/ttl"
+	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -678,4 +682,375 @@ func TestHintFileIntegration_MergeAfterRestartKeepsData(t *testing.T) {
 			require.NoError(t, db.Close())
 		}
 	})
+}
+
+func TestLoadHintFileCorruptedFallbackAtomic(t *testing.T) {
+	copyDBDir := func(t *testing.T, src, dst string) {
+		t.Helper()
+		entries, err := os.ReadDir(src)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			if entry.IsDir() || entry.Name() == FLockName {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(src, entry.Name()))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dst, entry.Name()), data, 0o644))
+		}
+	}
+
+	readHintEntries := func(t *testing.T, hintPath string) []*HintEntry {
+		t.Helper()
+		reader := &HintFileReader{}
+		require.NoError(t, reader.Open(hintPath))
+		defer func() { _ = reader.Close() }()
+
+		var entries []*HintEntry
+		for {
+			e, err := reader.Read()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			entries = append(entries, e)
+		}
+		return entries
+	}
+
+	writeHintEntries := func(t *testing.T, hintPath string, entries []*HintEntry) {
+		t.Helper()
+		writer := &HintFileWriter{}
+		require.NoError(t, writer.Create(hintPath))
+		for _, e := range entries {
+			require.NoError(t, writer.Write(e))
+		}
+		require.NoError(t, writer.Sync())
+		require.NoError(t, writer.Close())
+	}
+
+	cloneHintEntry := func(e *HintEntry) *HintEntry {
+		cp := *e
+		cp.Key = append([]byte(nil), e.Key...)
+		return &cp
+	}
+
+	newDirectHintTestDB := func(t *testing.T, opts Options) *DB {
+		t.Helper()
+		testDB := &DB{
+			opt:                     opts,
+			fm:                      NewFileManager(opts.RWMode, opts.MaxFdNumsInCache, opts.CleanFdsCacheThreshold, opts.SegmentSize),
+			hintKeyAndRAMIdxModeLru: utils.NewLruCache(opts.HintKeyAndRAMIdxCacheSize),
+		}
+		testDB.ttlService = ttl.NewService(ttl.NewRealClock(), opts.TTLConfig, nil)
+		testDB.Index = testDB.newIndex()
+		bm, err := NewBucketManager(opts.Dir)
+		require.NoError(t, err)
+		testDB.bucketMgr = bm
+		require.NoError(t, testDB.rebuildBucketManager())
+		return testDB
+	}
+
+	assertDirectLoadFailsAtomically := func(t *testing.T, opts Options, fid int64, expectedErr error) {
+		t.Helper()
+		testDB := newDirectHintTestDB(t, opts)
+		defer func() {
+			_ = testDB.bucketMgr.Close()
+			_ = testDB.fm.Close()
+		}()
+
+		loaded, err := testDB.loadHintFile(fid)
+		require.False(t, loaded)
+		require.Error(t, err)
+		if expectedErr != nil {
+			require.ErrorIs(t, err, expectedErr)
+		}
+		require.Equal(t, 0, testDB.KeyCount, "failed loadHintFile must not mutate KeyCount")
+		require.Empty(t, testDB.Index.BTree.Idx)
+		require.Empty(t, testDB.Index.List.Idx)
+		require.Empty(t, testDB.Index.Set.Idx)
+		require.Empty(t, testDB.Index.SortedSet.Idx)
+	}
+
+	const (
+		kvBucket   = "kv"
+		listBucket = "list"
+		setBucket  = "set"
+		zsetBucket = "zset"
+		btKeys     = 10
+	)
+	listKey := []byte("list-ttl-key")
+	setKey := []byte("set-key")
+	zsetKey := []byte("zset-key")
+	valPad := bytes.Repeat([]byte("v"), 350)
+
+	verifyRecoveredDB := func(t *testing.T, db *DB, wantKeyCount int, wantRecordCount int64) {
+		t.Helper()
+		require.Equal(t, wantKeyCount, db.KeyCount)
+		require.Equal(t, wantRecordCount, db.RecordCount)
+		gotRecCnt, err := db.getRecordCount()
+		require.NoError(t, err)
+		require.Equal(t, wantRecordCount, gotRecCnt)
+
+		for i := 0; i < btKeys; i++ {
+			wantVal := append([]byte(fmt.Sprintf("final-%02d-", i)), valPad...)
+			txGet(t, db, kvBucket, []byte(fmt.Sprintf("k-%02d", i)), wantVal, nil)
+		}
+
+		require.NoError(t, db.View(func(tx *Tx) error {
+			items, err := tx.LRange(listBucket, listKey, 0, -1)
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c")}, items)
+
+			listTTL, err := tx.GetListTTL(listBucket, listKey)
+			require.NoError(t, err)
+			require.Greater(t, listTTL, uint32(0))
+
+			members, err := tx.SMembers(setBucket, setKey)
+			require.NoError(t, err)
+			require.Len(t, members, 2)
+
+			zmembers, err := tx.ZRangeByScore(zsetBucket, zsetKey, 0, 10, nil)
+			require.NoError(t, err)
+			require.Len(t, zmembers, 2)
+			return nil
+		}))
+	}
+
+	for _, idxMode := range []EntryIdxMode{HintKeyValAndRAMIdxMode, HintKeyAndRAMIdxMode} {
+		modeName := "HintKeyValAndRAMIdxMode"
+		if idxMode == HintKeyAndRAMIdxMode {
+			modeName = "HintKeyAndRAMIdxMode"
+		}
+
+		t.Run(modeName, func(t *testing.T) {
+			seedDir := t.TempDir()
+			opts := DefaultOptions
+			opts.Dir = seedDir
+			opts.SegmentSize = 8 * KB
+			opts.EnableMergeV2 = true
+			opts.EnableHintFile = true
+			opts.EntryIdxMode = idxMode
+			opts.HintKeyAndRAMIdxCacheSize = 0
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			require.NoError(t, err)
+
+			txCreateBucket(t, db, DataStructureBTree, kvBucket, nil)
+			txCreateBucket(t, db, DataStructureList, listBucket, nil)
+			txCreateBucket(t, db, DataStructureSet, setBucket, nil)
+			txCreateBucket(t, db, DataStructureSortedSet, zsetBucket, nil)
+
+			// Overwrite the same keys multiple times to generate >= 2 files
+			// while keeping the post-merge output inside merge_0.dat/merge_0.hint.
+			for round := 0; round < 4; round++ {
+				for i := 0; i < btKeys; i++ {
+					prefix := fmt.Sprintf("r%d-%02d-", round, i)
+					if round == 3 {
+						prefix = fmt.Sprintf("final-%02d-", i)
+					}
+					txPut(t, db, kvBucket, []byte(fmt.Sprintf("k-%02d", i)), append([]byte(prefix), valPad...), Persistent, nil, nil)
+				}
+			}
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.RPush(listBucket, listKey, []byte("a"), []byte("b"), []byte("c"))
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.ExpireList(listBucket, listKey, 3600)
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.SAdd(setBucket, setKey, []byte("s1"), []byte("s2"))
+			}))
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				if err := tx.ZAdd(zsetBucket, zsetKey, 1.5, []byte("z1")); err != nil {
+					return err
+				}
+				return tx.ZAdd(zsetBucket, zsetKey, 2.5, []byte("z2"))
+			}))
+
+			require.NoError(t, db.Merge())
+			require.NoError(t, db.Close())
+
+			mergeFid := GetMergeFileID(0)
+			seedHintPath := getHintPath(mergeFid, seedDir)
+			_, err = os.Stat(seedHintPath)
+			require.NoError(t, err)
+			_, err = os.Stat(getHintPath(GetMergeFileID(1), seedDir))
+			require.ErrorIs(t, err, os.ErrNotExist, "all merged entries should fit in merge_0")
+
+			baseEntries := readHintEntries(t, seedHintPath)
+			require.GreaterOrEqual(t, len(baseEntries), 18)
+
+			// Baseline clean reopen via hint file.
+			cleanDir := t.TempDir()
+			copyDBDir(t, seedDir, cleanDir)
+			cleanOpts := opts
+			cleanOpts.Dir = cleanDir
+			cleanDB, err := Open(cleanOpts)
+			require.NoError(t, err)
+			baseKeyCount := cleanDB.KeyCount
+			baseRecordCount := cleanDB.RecordCount
+			verifyRecoveredDB(t, cleanDB, baseKeyCount, baseRecordCount)
+			require.NoError(t, cleanDB.Close())
+
+			runCase := func(name string, corrupt func(t *testing.T, dir string, entries []*HintEntry), wantErr error) {
+				t.Helper()
+				t.Run(name, func(t *testing.T) {
+					workDir := t.TempDir()
+					copyDBDir(t, seedDir, workDir)
+
+					cloned := make([]*HintEntry, len(baseEntries))
+					for i, e := range baseEntries {
+						cloned[i] = cloneHintEntry(e)
+					}
+					corrupt(t, workDir, cloned)
+
+					caseOpts := opts
+					caseOpts.Dir = workDir
+					assertDirectLoadFailsAtomically(t, caseOpts, mergeFid, wantErr)
+
+					reopened, err := Open(caseOpts)
+					require.NoError(t, err)
+					defer func() { _ = reopened.Close() }()
+					verifyRecoveredDB(t, reopened, baseKeyCount, baseRecordCount)
+				})
+			}
+
+			runCase("truncated_mid_hint", func(t *testing.T, dir string, entries []*HintEntry) {
+				hintPath := getHintPath(mergeFid, dir)
+				raw, err := os.ReadFile(hintPath)
+				require.NoError(t, err)
+				// Keep several valid leading entries, then cut mid-entry.
+				cut := 0
+				for i := 0; i < 5; i++ {
+					cut += len(entries[i].Encode())
+				}
+				sixth := len(entries[5].Encode())
+				cut += sixth / 2
+				require.Less(t, cut, len(raw))
+				require.NoError(t, os.WriteFile(hintPath, raw[:cut], 0o644))
+			}, ErrHintFileCorrupted)
+
+			runCase("bogus_ds_no_panic", func(t *testing.T, dir string, entries []*HintEntry) {
+				entries[len(entries)/2].Ds = 99
+				writeHintEntries(t, getHintPath(mergeFid, dir), entries)
+			}, ErrHintFileCorrupted)
+
+			runCase("bogus_flag", func(t *testing.T, dir string, entries []*HintEntry) {
+				entries[len(entries)/2].Flag = 999
+				writeHintEntries(t, getHintPath(mergeFid, dir), entries)
+			}, ErrHintFileCorrupted)
+
+			runCase("mismatched_file_id", func(t *testing.T, dir string, entries []*HintEntry) {
+				entries[len(entries)/2].FileID = mergeFid - 1
+				writeHintEntries(t, getHintPath(mergeFid, dir), entries)
+			}, ErrHintFileCorrupted)
+
+			tamperDataPos := func(match func(*HintEntry) bool, corruptPos func(uint64) uint64) func(*testing.T, string, []*HintEntry) {
+				return func(t *testing.T, dir string, entries []*HintEntry) {
+					found := false
+					for _, e := range entries {
+						if match(e) {
+							e.DataPos = corruptPos(e.DataPos)
+							found = true
+							break
+						}
+					}
+					require.True(t, found, "matching hint entry not found")
+					writeHintEntries(t, getHintPath(mergeFid, dir), entries)
+				}
+			}
+
+			runCase("out_of_bounds_data_pos", tamperDataPos(func(e *HintEntry) bool {
+				return e.Ds == DataStructureBTree
+			}, func(uint64) uint64 {
+				return uint64(opts.SegmentSize) + 100
+			}), ErrHintFileCorrupted)
+
+			runCase("tampered_value_size_no_panic", func(t *testing.T, dir string, entries []*HintEntry) {
+				found := false
+				for _, e := range entries {
+					if e.Ds == DataStructureSet {
+						e.ValueSize = uint32(opts.SegmentSize) - uint32(e.DataPos) - e.KeySize
+						found = true
+						break
+					}
+				}
+				require.True(t, found, "set hint entry not found")
+				writeHintEntries(t, getHintPath(mergeFid, dir), entries)
+			}, nil)
+
+			if idxMode == HintKeyValAndRAMIdxMode {
+				runCase("value_read_failure_btree", tamperDataPos(func(e *HintEntry) bool {
+					return e.Ds == DataStructureBTree
+				}, func(pos uint64) uint64 {
+					return pos + 1
+				}), nil)
+			} else {
+				runCase("value_read_failure_set", tamperDataPos(func(e *HintEntry) bool {
+					return e.Ds == DataStructureSet
+				}, func(pos uint64) uint64 {
+					return pos + 1
+				}), nil)
+				runCase("value_read_failure_zset", tamperDataPos(func(e *HintEntry) bool {
+					return e.Ds == DataStructureSortedSet
+				}, func(pos uint64) uint64 {
+					return pos + 1
+				}), nil)
+				runCase("value_read_failure_list_ttl", tamperDataPos(func(e *HintEntry) bool {
+					return e.Ds == DataStructureList && e.Flag == DataExpireListFlag
+				}, func(pos uint64) uint64 {
+					return pos + 1
+				}), nil)
+
+				t.Run("phase2_apply_failure_resets_cleanly", func(t *testing.T) {
+					workDir := t.TempDir()
+					copyDBDir(t, seedDir, workDir)
+
+					var listBucketID uint64
+					for _, e := range baseEntries {
+						if e.Ds == DataStructureList {
+							listBucketID = e.BucketId
+							break
+						}
+					}
+					require.NotZero(t, listBucketID)
+
+					cloned := make([]*HintEntry, len(baseEntries), len(baseEntries)+1)
+					for i, e := range baseEntries {
+						cloned[i] = cloneHintEntry(e)
+					}
+					cloned = append(cloned, &HintEntry{
+						BucketId:  listBucketID,
+						KeySize:   uint32(len("nonexistent-list")),
+						ValueSize: 0,
+						Timestamp: uint64(time.Now().Unix()),
+						TTL:       Persistent,
+						Flag:      DataLPopFlag,
+						Status:    Committed,
+						Ds:        DataStructureList,
+						DataPos:   0,
+						FileID:    mergeFid,
+						Key:       []byte("nonexistent-list"),
+					})
+					writeHintEntries(t, getHintPath(mergeFid, workDir), cloned)
+
+					caseOpts := opts
+					caseOpts.Dir = workDir
+					testDB := newDirectHintTestDB(t, caseOpts)
+					loaded, err := testDB.loadHintFile(mergeFid)
+					_ = testDB.bucketMgr.Close()
+					_ = testDB.fm.Close()
+					require.False(t, loaded)
+					require.ErrorIs(t, err, errHintApplyFailed)
+					require.Equal(t, 0, testDB.KeyCount)
+
+					reopened, err := Open(caseOpts)
+					require.NoError(t, err)
+					defer func() { _ = reopened.Close() }()
+					verifyRecoveredDB(t, reopened, baseKeyCount, baseRecordCount)
+				})
+			}
+		})
+	}
 }
