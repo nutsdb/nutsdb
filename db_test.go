@@ -890,6 +890,23 @@ func TestDB_Backup(t *testing.T) {
 	})
 }
 
+func TestCopyDirErrors(t *testing.T) {
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "backup")
+
+	require.Error(t, copyDir(filepath.Join(src, "missing"), dst, nil))
+
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+	require.Error(t, copyDir(src, filepath.Join(blocker, "backup"), nil))
+
+	sourceFile := filepath.Join(src, "entry")
+	require.NoError(t, os.WriteFile(sourceFile, []byte("content"), 0o600))
+	destination := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(destination, "entry"), 0o700))
+	require.Error(t, copyDir(src, destination, nil))
+}
+
 func TestDB_BackupTarGZ(t *testing.T) {
 	opts := DefaultOptions
 	opts.SegmentSize = 8 * KB

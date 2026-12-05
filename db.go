@@ -256,7 +256,7 @@ func (db *DB) BackupTarGZ(w io.Writer) error {
 		return filepath.Clean(path) == filepath.Clean(lockPath)
 	}
 	return db.View(func(tx *Tx) error {
-		return utils.TarGZCompress(w, db.opt.Dir, skipLock)
+		return utils.TarGZCompressFilter(w, db.opt.Dir, skipLock)
 	})
 }
 
