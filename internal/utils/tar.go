@@ -23,32 +23,23 @@ import (
 	"strings"
 )
 
-func TarGZCompress(dst io.Writer, src string) error {
-	return TarGZCompressFilter(dst, src, nil)
-}
-
-// TarGZCompressFilter is like TarGZCompress but omits every file for which
-// skip returns true. skip may be nil.
-func TarGZCompressFilter(dst io.Writer, src string, skip func(path string) bool) error {
+func TarGZCompress(dst io.Writer, src string, skip func(path string) bool) error {
 	gz := gzip.NewWriter(dst)
-	defer func() { _ = gz.Close() }()
-	return TarCompressFilter(gz, src, skip)
+	if err := TarCompress(gz, src, skip); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	return gz.Close()
 }
 
 // https://blog.ralch.com/articles/golang-working-with-tar-and-gzip
-func TarCompress(dst io.Writer, src string) error {
-	return TarCompressFilter(dst, src, nil)
-}
-
-// TarCompressFilter is like TarCompress but omits every file for which skip
-// returns true. skip may be nil.
-func TarCompressFilter(dst io.Writer, src string, skip func(path string) bool) error {
+func TarCompress(dst io.Writer, src string, skip func(path string) bool) error {
 	tarball := tar.NewWriter(dst)
-	defer func() { _ = tarball.Close() }()
 
 	info, err := os.Stat(src)
 	if err != nil {
-		return nil
+		_ = tarball.Close()
+		return err
 	}
 
 	var baseDir string
@@ -56,7 +47,7 @@ func TarCompressFilter(dst io.Writer, src string, skip func(path string) bool) e
 		baseDir = filepath.Base(src)
 	}
 
-	return filepath.Walk(src,
+	walkErr := filepath.Walk(src,
 		func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -92,4 +83,9 @@ func TarCompressFilter(dst io.Writer, src string, skip func(path string) bool) e
 			_, err = io.Copy(tarball, file)
 			return err
 		})
+	closeErr := tarball.Close()
+	if walkErr != nil {
+		return walkErr
+	}
+	return closeErr
 }

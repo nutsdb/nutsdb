@@ -28,7 +28,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -880,50 +879,62 @@ func TestDB_GetKeyNotFound(t *testing.T) {
 }
 
 func TestDB_Backup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip()
-	}
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	opts := DefaultOptions
+	opts.SegmentSize = 8 * KB
+	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+		writeBackupTestRecord(t, db)
 		backUpDir := filepath.Join(t.TempDir(), "nutsdb-backup")
 		require.NoError(t, db.Backup(backUpDir))
+		require.FileExists(t, filepath.Join(backUpDir, "0.dat"))
+		require.NoFileExists(t, filepath.Join(backUpDir, FLockName))
 	})
 }
 
 func TestDB_BackupTarGZ(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip()
-	}
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
-		backUpFile := filepath.Join(t.TempDir(), "nutsdb-backup", "backup.tar.gz")
+	opts := DefaultOptions
+	opts.SegmentSize = 8 * KB
+	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+		writeBackupTestRecord(t, db)
+		var buf bytes.Buffer
+		require.NoError(t, db.BackupTarGZ(&buf))
 
-		_ = os.MkdirAll(filepath.Dir(backUpFile), os.ModePerm)
-		f, err := os.Create(backUpFile)
-		require.NoError(t, err)
-		require.NoError(t, db.BackupTarGZ(f))
+		files := readBackupTarGZ(t, &buf)
+		require.Contains(t, files, "0.dat")
+		require.NotEmpty(t, files["0.dat"])
+		require.NotContains(t, files, FLockName)
 	})
 }
 
 // TestDB_BackupTarGZ_SkipsLockFile ensures the archive does not contain the
 // directory lock file, which is held open (and locked on Windows) by the DB.
-func TestDB_BackupTarGZ_SkipsLockFile(t *testing.T) {
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
-		var buf bytes.Buffer
-		require.NoError(t, db.BackupTarGZ(&buf))
+func writeBackupTestRecord(t *testing.T, db *DB) {
+	t.Helper()
+	const bucket = "backup-test"
+	txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+	txPut(t, db, bucket, []byte("key"), []byte("backup value"), Persistent, nil, nil)
+}
 
-		gz, err := gzip.NewReader(&buf)
-		require.NoError(t, err)
-		tr := tar.NewReader(gz)
-		for {
-			hdr, err := tr.Next()
-			if err == io.EOF {
-				break
-			}
-			require.NoError(t, err)
-			if filepath.Base(hdr.Name) == FLockName {
-				t.Errorf("backup archive contains lock file entry: %s", hdr.Name)
-			}
+func readBackupTarGZ(t *testing.T, compressed *bytes.Buffer) map[string][]byte {
+	t.Helper()
+	gz, err := gzip.NewReader(compressed)
+	require.NoError(t, err)
+	tr := tar.NewReader(gz)
+	files := make(map[string][]byte)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
 		}
-	})
+		require.NoError(t, err)
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		contents, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		files[filepath.Base(hdr.Name)] = contents
+	}
+	require.NoError(t, gz.Close())
+	return files
 }
 
 // TestDB_Close_CompleteShutdownFlow tests the complete shutdown flow
