@@ -29,19 +29,18 @@ func TestTarGZCompress(t *testing.T) {
 	_ = f.Close()
 	f, err = os.Create(backupFile)
 	require.NoError(t, err)
-	require.NoError(t, utils.TarCompress(f, realPath))
+	require.NoError(t, utils.TarCompress(f, realPath, nil))
 	defer func() { _ = f.Close() }()
 }
 
-func TestTarCompressionFilters(t *testing.T) {
+func TestTarCompressionSkipsFiles(t *testing.T) {
 	tests := []struct {
 		name       string
 		compressed bool
-		filter     func(io.Writer, string, func(string) bool) error
-		legacy     func(io.Writer, string) error
+		compress   func(io.Writer, string, func(string) bool) error
 	}{
-		{"tar", false, utils.TarCompressFilter, utils.TarCompress},
-		{"tar.gz", true, utils.TarGZCompressFilter, utils.TarGZCompress},
+		{"tar", false, utils.TarCompress},
+		{"tar.gz", true, utils.TarGZCompress},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -51,30 +50,29 @@ func TestTarCompressionFilters(t *testing.T) {
 			}
 
 			var filtered bytes.Buffer
-			err := tt.filter(&filtered, src, func(path string) bool {
+			err := tt.compress(&filtered, src, func(path string) bool {
 				return filepath.Base(path) == "skip.txt"
 			})
 			require.NoError(t, err)
 			require.ElementsMatch(t, []string{"keep.txt"}, archiveFileNames(t, filtered.Bytes(), tt.compressed))
 
-			// The original API delegates with a nil filter, so both files remain in the archive.
 			var unfiltered bytes.Buffer
-			require.NoError(t, tt.legacy(&unfiltered, src))
+			require.NoError(t, tt.compress(&unfiltered, src, nil))
 			require.ElementsMatch(t, []string{"keep.txt", "skip.txt"}, archiveFileNames(t, unfiltered.Bytes(), tt.compressed))
 		})
 	}
 }
 
-func TestTarCompressFilterWriteError(t *testing.T) {
+func TestTarCompressWriteError(t *testing.T) {
 	src := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(src, "file.txt"), []byte("content"), 0o600))
 
 	wantErr := errors.New("write failed")
-	err := utils.TarCompressFilter(errorWriter{err: wantErr}, src, nil)
+	err := utils.TarCompress(errorWriter{err: wantErr}, src, nil)
 	require.ErrorIs(t, err, wantErr)
 }
 
-func TestTarCompressFilterOpenError(t *testing.T) {
+func TestTarCompressOpenError(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks may require elevated privileges on Windows")
 	}
@@ -83,7 +81,7 @@ func TestTarCompressFilterOpenError(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(src, "missing-target"), filepath.Join(src, "broken-link")))
 
 	var archive bytes.Buffer
-	require.Error(t, utils.TarCompressFilter(&archive, src, nil))
+	require.Error(t, utils.TarCompress(&archive, src, nil))
 }
 
 type errorWriter struct {

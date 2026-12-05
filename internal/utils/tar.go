@@ -23,26 +23,14 @@ import (
 	"strings"
 )
 
-func TarGZCompress(dst io.Writer, src string) error {
-	return TarGZCompressFilter(dst, src, nil)
-}
-
-// TarGZCompressFilter is like TarGZCompress but omits every file for which
-// skip returns true. skip may be nil.
-func TarGZCompressFilter(dst io.Writer, src string, skip func(path string) bool) error {
+func TarGZCompress(dst io.Writer, src string, skip func(path string) bool) error {
 	gz := gzip.NewWriter(dst)
 	defer func() { _ = gz.Close() }()
-	return TarCompressFilter(gz, src, skip)
+	return TarCompress(gz, src, skip)
 }
 
 // https://blog.ralch.com/articles/golang-working-with-tar-and-gzip
-func TarCompress(dst io.Writer, src string) error {
-	return TarCompressFilter(dst, src, nil)
-}
-
-// TarCompressFilter is like TarCompress but omits every file for which skip
-// returns true. skip may be nil.
-func TarCompressFilter(dst io.Writer, src string, skip func(path string) bool) error {
+func TarCompress(dst io.Writer, src string, skip func(path string) bool) error {
 	tarball := tar.NewWriter(dst)
 	defer func() { _ = tarball.Close() }()
 
