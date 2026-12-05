@@ -241,14 +241,74 @@ func (db *DB) View(fn func(tx *Tx) error) error {
 // Backup copies the database to file directory at the given dir.
 func (db *DB) Backup(dir string) error {
 	return db.View(func(tx *Tx) error {
-		return filesystem.CopyDir(db.opt.Dir, dir)
+		return copyDir(db.opt.Dir, dir, func(path string) bool {
+			return filepath.Clean(path) == filepath.Join(filepath.Clean(db.opt.Dir), FLockName)
+		})
 	})
 }
 
 // BackupTarGZ Backup copy the database to writer.
 func (db *DB) BackupTarGZ(w io.Writer) error {
+	// The directory lock file is held open by this DB (and locked on Windows),
+	// so it must not be archived; reading it fails with a lock error there.
+	lockPath := filepath.Join(db.opt.Dir, FLockName)
+	skipLock := func(path string) bool {
+		return filepath.Clean(path) == filepath.Clean(lockPath)
+	}
 	return db.View(func(tx *Tx) error {
-		return utils.TarGZCompress(w, db.opt.Dir)
+		return utils.TarGZCompress(w, db.opt.Dir, skipLock)
+	})
+}
+
+// copyDir copies src recursively to dst, skipping files matched by skip.
+func copyDir(src, dst string, skip func(path string) bool) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, srcInfo.Mode()); err != nil {
+		return err
+	}
+
+	return filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == src {
+			return nil
+		}
+		if !info.IsDir() && skip != nil && skip(path) {
+			return nil
+		}
+
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		dstPath := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(dstPath, info.Mode())
+		}
+
+		source, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = source.Close() }()
+
+		target, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(target, source)
+		closeErr := target.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.Chmod(dstPath, info.Mode())
 	})
 }
 
