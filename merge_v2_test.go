@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -4136,4 +4137,511 @@ func TestListTTLRefreshAcrossReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("verify after reopen: %v", err)
 	}
+}
+
+func TestParseMergeSeqBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantSeq int
+		wantOK  bool
+	}{
+		{"merge_0", 0, true},
+		{"merge_0.dat", 0, true},
+		{"merge_0.hint", 0, true},
+		{"merge_42.hint", 42, true},
+		{"merge_42.dat", 42, true},
+		{"merge_-1", 0, false},
+		{"merge_-1.dat", 0, false},
+		{"merge_-1.hint", 0, false},
+		{"merge_.dat", 0, false},
+		{"merge_.hint", 0, false},
+		{"merge_", 0, false},
+		{"merge_abc.dat", 0, false},
+		{"merge_1abc.dat", 0, false},
+		{"merge_manifest.json", 0, false},
+		{"merge_manifest.json.tmp", 0, false},
+		{"0.dat", 0, false},
+		// Only a known suffix may follow the sequence: truncating at any dot
+		// would turn stray files into duplicates of an existing merge file.
+		{"merge_0.bak", 0, false},
+		{"merge_0.bak.dat", 0, false},
+		{"merge_0.tmp.hint", 0, false},
+		{"merge_0.dat.bak", 0, false},
+		{"merge_0.dat.dat", 0, false},
+		{"merge_0.hint.dat", 0, false},
+	}
+
+	for _, tc := range cases {
+		seq, ok := parseMergeSeq(tc.name)
+		if ok != tc.wantOK {
+			t.Errorf("parseMergeSeq(%q) ok = %v, want %v", tc.name, ok, tc.wantOK)
+			continue
+		}
+		if ok && seq != tc.wantSeq {
+			t.Errorf("parseMergeSeq(%q) seq = %d, want %d", tc.name, seq, tc.wantSeq)
+		}
+	}
+}
+
+func TestEnumerateDataFileIDsRejectsNegativeIDs(t *testing.T) {
+	dir := t.TempDir()
+
+	createFile := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+
+	createFile("0.dat")
+	createFile("1.dat")
+	createFile("-1.dat")
+	createFile("-999.dat")
+	createFile("merge_-1.dat")
+	createFile("merge_0.dat")
+	// Stray files that share the prefix of a real merge file must not be
+	// enumerated as a second copy of sequence 0.
+	createFile("merge_0.bak.dat")
+	createFile("merge_0.tmp.hint")
+	createFile("merge_0.dat.dat")
+
+	userIDs, mergeIDs, err := enumerateDataFileIDs(dir)
+	if err != nil {
+		t.Fatalf("enumerateDataFileIDs failed: %v", err)
+	}
+
+	if len(userIDs) != 2 || userIDs[0] != 0 || userIDs[1] != 1 {
+		t.Fatalf("userIDs = %v, want [0 1]", userIDs)
+	}
+	if len(mergeIDs) != 1 || mergeIDs[0] != GetMergeFileID(0) {
+		t.Fatalf("mergeIDs = %v, want [%d]", mergeIDs, GetMergeFileID(0))
+	}
+
+	// A negative sequence must never wrap around into a positive file ID.
+	for _, fid := range append(append([]int64(nil), userIDs...), mergeIDs...) {
+		if fid == math.MaxInt64 {
+			t.Fatalf("enumerated wrapped file ID %d from a negative merge sequence", fid)
+		}
+		if fid < 0 && !IsMergeFile(fid) {
+			t.Fatalf("negative file ID %d is not a merge file ID", fid)
+		}
+	}
+}
+
+func TestPurgeMergeFilesRemovesOrphanHintsAndManifestTmp(t *testing.T) {
+	dir := t.TempDir()
+
+	createFile := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+
+	createFile("0.dat")
+	createFile("0.hint")
+	createFile("merge_0.dat")
+	createFile("merge_0.hint")
+	createFile("merge_1.hint") // orphan: its data file is already gone
+	createFile("merge_2.dat")
+	createFile("merge_2.hint")
+	// Stray files that merely share a merge file prefix are not merge files.
+	createFile("merge_0.bak.dat")
+	createFile("merge_0.tmp.hint")
+	createFile("merge_2.bak.dat")
+	createFile("merge_2.tmp.hint")
+	createFile(mergeManifestFileName)
+	createFile(mergeManifestFileName + mergeManifestTempFileSuffix)
+
+	keep := map[int64]struct{}{GetMergeFileID(0): {}}
+	if err := purgeMergeFiles(dir, keep); err != nil {
+		t.Fatalf("purgeMergeFiles: %v", err)
+	}
+
+	for _, name := range []string{
+		"0.dat", "0.hint", "merge_0.dat", "merge_0.hint", mergeManifestFileName,
+		"merge_0.bak.dat", "merge_0.tmp.hint", "merge_2.bak.dat", "merge_2.tmp.hint",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s should be preserved: %v", name, err)
+		}
+	}
+	for _, name := range []string{"merge_1.hint", "merge_2.dat", "merge_2.hint", mergeManifestFileName + mergeManifestTempFileSuffix} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s should be purged, stat err = %v", name, err)
+		}
+	}
+}
+
+const leftoverBucket = "leftover-kv"
+
+func openLeftoverMergeDB(t *testing.T) (*DB, Options) {
+	t.Helper()
+
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SegmentSize = 32 * KB
+	opts.EnableMergeV2 = true
+	opts.EnableHintFile = true
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() {
+		if !db.IsClose() {
+			_ = db.Close()
+		}
+	})
+	return db, opts
+}
+
+func leftoverValue(tag string) []byte {
+	return bytes.Repeat([]byte(tag), 128)
+}
+
+func leftoverPut(t *testing.T, db *DB, key string, value []byte) {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		return tx.Put(leftoverBucket, []byte(key), value, Persistent)
+	}); err != nil {
+		t.Fatalf("put %s: %v", key, err)
+	}
+}
+
+func leftoverDelete(t *testing.T, db *DB, key string) {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		return tx.Delete(leftoverBucket, []byte(key))
+	}); err != nil {
+		t.Fatalf("delete %s: %v", key, err)
+	}
+}
+
+func leftoverCreateBucket(t *testing.T, db *DB) {
+	t.Helper()
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, leftoverBucket)
+	}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+}
+
+// seedLeftoverData spreads keys over several data files and then overwrites and
+// deletes part of them, so the old files hold stale values that would win a
+// replay ordered after the merge files.
+func seedLeftoverData(t *testing.T, db *DB) (map[string][]byte, []string) {
+	t.Helper()
+	leftoverCreateBucket(t, db)
+
+	expected := make(map[string][]byte)
+	var deleted []string
+
+	for i := 0; i < 300; i++ {
+		key := fmt.Sprintf("key-%04d", i)
+		leftoverPut(t, db, key, leftoverValue("old"))
+		expected[key] = leftoverValue("old")
+	}
+	for i := 0; i < 100; i++ {
+		key := fmt.Sprintf("key-%04d", i)
+		leftoverPut(t, db, key, leftoverValue("new"))
+		expected[key] = leftoverValue("new")
+	}
+	for i := 100; i < 200; i++ {
+		key := fmt.Sprintf("key-%04d", i)
+		leftoverDelete(t, db, key)
+		delete(expected, key)
+		deleted = append(deleted, key)
+	}
+
+	return expected, deleted
+}
+
+// crashMergeAfterCommit stops the first merge right after its manifest was
+// marked committed, so the old files and the manifest stay on disk while the
+// database keeps running.
+func crashMergeAfterCommit(t *testing.T, db *DB) {
+	t.Helper()
+
+	errCleanup := errors.New("simulated cleanup failure")
+	mergeV2TestHookCommitted = func() error { return errCleanup }
+	defer func() { mergeV2TestHookCommitted = nil }()
+
+	if err := db.Merge(); !errors.Is(err, errCleanup) {
+		t.Fatalf("first merge: expected simulated cleanup failure, got %v", err)
+	}
+}
+
+// simulatePartialCleanup deletes part of the old files the committed manifest
+// still refers to, as cleanupOldFiles does before failing midway, and returns
+// the data file paths it leaves behind.
+func simulatePartialCleanup(t *testing.T, db *DB) []string {
+	t.Helper()
+	dir := db.opt.Dir
+
+	manifest, err := loadMergeManifest(dir)
+	if err != nil {
+		t.Fatalf("load leftover manifest: %v", err)
+	}
+	if manifest == nil {
+		t.Fatal("a committed manifest should be left on disk")
+	}
+	if manifest.Status != manifestStatusCommitted {
+		t.Fatalf("manifest status = %q, want %q", manifest.Status, manifestStatusCommitted)
+	}
+
+	var oldIDs []int64
+	for _, fid := range manifest.PendingOldFileIDs {
+		if IsMergeFile(fid) {
+			continue
+		}
+		oldIDs = append(oldIDs, fid)
+	}
+	if len(oldIDs) < 2 {
+		t.Fatalf("expected several old file IDs, got %v", oldIDs)
+	}
+
+	// An interrupted cleanup can leave any subset of the old files behind. The
+	// oldest ones are kept on purpose: they carry the stale values and the puts
+	// of the keys that were deleted later, so replaying them after the merge
+	// files would visibly regress the data.
+	half := len(oldIDs) / 2
+	for _, fid := range oldIDs[half:] {
+		for _, path := range []string{getDataPath(fid, dir), getHintPath(fid, dir)} {
+			// Close cached descriptors first, as cleanupOldFiles does, because
+			// Windows refuses to unlink a file that is still open.
+			db.closeCachedFd(path)
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("remove %s: %v", path, err)
+			}
+		}
+	}
+
+	var leftover []string
+	for _, fid := range oldIDs[:half] {
+		path := getDataPath(fid, dir)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("leftover %s should still exist: %v", path, err)
+		}
+		leftover = append(leftover, path)
+	}
+	return leftover
+}
+
+func assertPathsRemoved(t *testing.T, paths []string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed, stat err = %v", path, err)
+		}
+	}
+}
+
+func assertNoMergeManifest(t *testing.T, dir string) {
+	t.Helper()
+	manifest, err := loadMergeManifest(dir)
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if manifest != nil {
+		t.Errorf("manifest should be gone, got %+v", manifest)
+	}
+	if _, err := os.Stat(filepath.Join(dir, mergeManifestFileName+mergeManifestTempFileSuffix)); !os.IsNotExist(err) {
+		t.Errorf("manifest temp file should be gone, stat err = %v", err)
+	}
+}
+
+func verifyLeftoverState(t *testing.T, db *DB, expected map[string][]byte, deleted []string) {
+	t.Helper()
+
+	if err := db.View(func(tx *Tx) error {
+		for key, want := range expected {
+			got, err := tx.Get(leftoverBucket, []byte(key))
+			if err != nil {
+				t.Errorf("get %s: %v", key, err)
+				continue
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("key %s regressed: got %d bytes starting with %q, want %q", key, len(got), firstBytes(got), firstBytes(want))
+			}
+		}
+		for _, key := range deleted {
+			if _, err := tx.Get(leftoverBucket, []byte(key)); !errors.Is(err, ErrKeyNotFound) {
+				t.Errorf("deleted key %s came back, err = %v", key, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("view: %v", err)
+	}
+}
+
+func firstBytes(b []byte) string {
+	if len(b) > 8 {
+		return string(b[:8])
+	}
+	return string(b)
+}
+
+// writePostMergeData adds writes on top of a database that already ran a merge,
+// so the newest values live in the newest files.
+func writePostMergeData(t *testing.T, db *DB, expected map[string][]byte) {
+	t.Helper()
+
+	for i := 200; i < 250; i++ {
+		key := fmt.Sprintf("key-%04d", i)
+		leftoverPut(t, db, key, leftoverValue("post"))
+		expected[key] = leftoverValue("post")
+	}
+	for i := 300; i < 400; i++ {
+		key := fmt.Sprintf("key-%04d", i)
+		leftoverPut(t, db, key, leftoverValue("post"))
+		expected[key] = leftoverValue("post")
+	}
+}
+
+func closeAndReopenLeftoverDB(t *testing.T, db *DB, opts Options) *DB {
+	t.Helper()
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	return reopened
+}
+
+// TestMergeV2LeftoverCommittedManifest covers a merge that was interrupted
+// after its manifest was marked committed, while the database kept running.
+// The next merge must recover that leftover state before it enumerates files
+// or overwrites the manifest, otherwise an aborted merge leaves stale positive
+// FileIDs next to the newer merge files and a restart replays them last.
+func TestMergeV2LeftoverCommittedManifest(t *testing.T) {
+	t.Run("SecondMergeSucceeds", func(t *testing.T) {
+		db, opts := openLeftoverMergeDB(t)
+		expected, deleted := seedLeftoverData(t, db)
+
+		crashMergeAfterCommit(t, db)
+		leftover := simulatePartialCleanup(t, db)
+
+		writePostMergeData(t, db, expected)
+
+		mergeV2TestHookEnteredWriting = func() error {
+			// The leftovers must be gone before this merge enumerates files,
+			// not merely cleaned up at the end of a successful merge.
+			for _, path := range leftover {
+				if _, err := os.Stat(path); err == nil {
+					t.Errorf("leftover %s must be removed before the manifest is overwritten", path)
+				}
+			}
+			return nil
+		}
+		defer func() { mergeV2TestHookEnteredWriting = nil }()
+
+		err := db.Merge()
+		if err != nil {
+			t.Fatalf("second merge: %v", err)
+		}
+
+		assertPathsRemoved(t, leftover)
+		assertNoMergeManifest(t, opts.Dir)
+
+		db = closeAndReopenLeftoverDB(t, db, opts)
+		defer func() { _ = db.Close() }()
+
+		verifyLeftoverState(t, db, expected, deleted)
+	})
+
+	t.Run("SecondMergeAbortsAfterWritingState", func(t *testing.T) {
+		db, opts := openLeftoverMergeDB(t)
+		expected, deleted := seedLeftoverData(t, db)
+
+		crashMergeAfterCommit(t, db)
+		leftover := simulatePartialCleanup(t, db)
+
+		writePostMergeData(t, db, expected)
+
+		errAbort := errors.New("simulated abort after the writing state")
+		mergeV2TestHookEnteredWriting = func() error {
+			// prepare() must already have cleaned up the leftovers, before the
+			// manifest of this merge replaced the committed one.
+			for _, path := range leftover {
+				if _, err := os.Stat(path); err == nil {
+					t.Errorf("leftover %s must be removed before the manifest is overwritten", path)
+				}
+			}
+			return errAbort
+		}
+		defer func() { mergeV2TestHookEnteredWriting = nil }()
+
+		err := db.Merge()
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("second merge: expected the simulated abort, got %v", err)
+		}
+
+		assertPathsRemoved(t, leftover)
+		assertNoMergeManifest(t, opts.Dir)
+
+		db = closeAndReopenLeftoverDB(t, db, opts)
+		defer func() { _ = db.Close() }()
+
+		verifyLeftoverState(t, db, expected, deleted)
+	})
+
+	t.Run("LeftoverRecoveryLeavesFewerThanTwoFiles", func(t *testing.T) {
+		db, opts := openLeftoverMergeDB(t)
+		leftoverCreateBucket(t, db)
+
+		var deleted []string
+		for i := 0; i < 300; i++ {
+			key := fmt.Sprintf("key-%04d", i)
+			leftoverPut(t, db, key, leftoverValue("old"))
+			deleted = append(deleted, key)
+		}
+		// Every key is deleted again, so the merge writes no output file at all
+		// and only the old files are left behind.
+		for _, key := range deleted {
+			leftoverDelete(t, db, key)
+		}
+
+		crashMergeAfterCommit(t, db)
+		leftover := simulatePartialCleanup(t, db)
+
+		if err := db.Merge(); !errors.Is(err, ErrDontNeedMerge) {
+			t.Fatalf("second merge: expected ErrDontNeedMerge, got %v", err)
+		}
+
+		assertPathsRemoved(t, leftover)
+		assertNoMergeManifest(t, opts.Dir)
+
+		db = closeAndReopenLeftoverDB(t, db, opts)
+		defer func() { _ = db.Close() }()
+
+		verifyLeftoverState(t, db, map[string][]byte{}, deleted)
+	})
+
+	t.Run("PrepareFailsWhenLeftoverRecoveryFails", func(t *testing.T) {
+		db, opts := openLeftoverMergeDB(t)
+		expected, deleted := seedLeftoverData(t, db)
+
+		if _, err := writeMergeManifest(opts.Dir, &mergeManifest{Status: "unknown"}); err != nil {
+			t.Fatalf("write invalid manifest: %v", err)
+		}
+
+		if err := db.Merge(); err == nil {
+			t.Fatal("expected prepare() to fail when leftover manifest recovery fails")
+		}
+
+		// db.mu must be released on failure so live reads keep working, and the
+		// manifest must not have been overwritten.
+		verifyLeftoverState(t, db, expected, deleted)
+		manifest, err := loadMergeManifest(opts.Dir)
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		if manifest == nil || manifest.Status != "unknown" {
+			t.Fatalf("manifest should remain untouched on recovery error, got %+v", manifest)
+		}
+	})
 }

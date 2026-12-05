@@ -135,6 +135,11 @@ type mergeOutput struct {
 // committed. A non-nil error stops the merge there, as if the process had died.
 var mergeV2TestHookCommitted func() error
 
+// mergeV2TestHookEnteredWriting, when set by a test, runs right after the
+// manifest has been written in the writing state. A non-nil error aborts the
+// merge there.
+var mergeV2TestHookEnteredWriting func() error
+
 // mergeV2 executes the complete merge operation using the V2 algorithm.
 // This is the main entry point for the merge process, orchestrating all phases.
 func (db *DB) mergeV2() error {
@@ -149,6 +154,11 @@ func (db *DB) mergeV2() error {
 	// Enter writing state - prepare for merge operations
 	if err := job.enterWritingState(); err != nil {
 		return job.abort(err)
+	}
+	if mergeV2TestHookEnteredWriting != nil {
+		if err := mergeV2TestHookEnteredWriting(); err != nil {
+			return job.abort(err)
+		}
 	}
 
 	// Rewrite phase - process all pending files and create merge outputs
@@ -200,6 +210,17 @@ func (job *mergeV2Job) prepare() error {
 
 	// Note: Concurrent merge prevention is handled by mergeWorker.performMerge()
 	// which sets the isMerging flag before calling this method
+
+	// A previous merge may have been interrupted after its manifest was marked
+	// committed, leaving old files behind while the database kept running.
+	// Recover that state first: enumerating now would pick the stale old files
+	// up again, and entering the writing state would overwrite the manifest
+	// that records they must be removed, so an aborted merge would leave stale
+	// positive FileIDs next to the newer merge files and replay them last.
+	if err := job.db.recoverMergeManifest(); err != nil {
+		job.db.mu.Unlock()
+		return fmt.Errorf("failed to recover leftover merge manifest: %w", err)
+	}
 
 	// Enumerate all data files (both user and merge files)
 	userIDs, mergeIDs, err := enumerateDataFileIDs(job.db.opt.Dir)

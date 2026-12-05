@@ -195,3 +195,131 @@ func TestRecoverMergeManifestUnknownStatusFails(t *testing.T) {
 		t.Fatal("recoverMergeManifest should fail on unknown status")
 	}
 }
+
+func TestRecoverMergeManifestWritingPurgesOrphanHintsAndManifestTmp(t *testing.T) {
+	dir := t.TempDir()
+
+	mustTouch := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("touch %s: %v", name, err)
+		}
+	}
+
+	mustTouch("merge_0.dat")
+	mustTouch("merge_0.hint")
+	mustTouch("merge_1.hint") // orphan: its data file is already gone
+	mustTouch("merge_2.dat")
+	mustTouch("merge_2.hint")
+	mustTouch("0.dat")
+
+	manifest := &mergeManifest{
+		Status:            manifestStatusWriting,
+		PendingOldFileIDs: []int64{GetMergeFileID(0), 0},
+	}
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	// Written after the manifest, as a crash between the temp write and the
+	// rename would leave it.
+	mustTouch(mergeManifestFileName + mergeManifestTempFileSuffix)
+
+	db := &DB{opt: Options{Dir: dir}}
+	if err := db.recoverMergeManifest(); err != nil {
+		t.Fatalf("recoverMergeManifest: %v", err)
+	}
+
+	for _, name := range []string{"merge_0.dat", "merge_0.hint", "0.dat"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s should be preserved: %v", name, err)
+		}
+	}
+	for _, name := range []string{"merge_1.hint", "merge_2.dat", "merge_2.hint", mergeManifestFileName + mergeManifestTempFileSuffix, mergeManifestFileName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s should be purged, stat err = %v", name, err)
+		}
+	}
+}
+
+func TestRecoverMergeManifestCommittedRemovesManifestTmp(t *testing.T) {
+	dir := t.TempDir()
+
+	mustTouch := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("touch %s: %v", name, err)
+		}
+	}
+
+	mustTouch("0.dat")
+
+	manifest := &mergeManifest{
+		Status:            manifestStatusCommitted,
+		PendingOldFileIDs: []int64{0},
+	}
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	mustTouch(mergeManifestFileName + mergeManifestTempFileSuffix)
+
+	db := &DB{opt: Options{Dir: dir}}
+	if err := db.recoverMergeManifest(); err != nil {
+		t.Fatalf("recoverMergeManifest: %v", err)
+	}
+
+	for _, name := range []string{"0.dat", mergeManifestFileName, mergeManifestFileName + mergeManifestTempFileSuffix} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s should be removed, stat err = %v", name, err)
+		}
+	}
+}
+
+func TestRecoverMergeManifestClosesCachedFds(t *testing.T) {
+	dir := t.TempDir()
+
+	dataPath := filepath.Join(dir, "0.dat")
+	if err := os.WriteFile(dataPath, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write data file: %v", err)
+	}
+
+	db := &DB{opt: Options{Dir: dir}, fm: NewFileManager(FileIO, 8, 0.5, 4*1024)}
+	t.Cleanup(func() { _ = db.fm.Close() })
+	if _, err := db.fm.GetDataFile(dataPath, 4*1024); err != nil {
+		t.Fatalf("open data file through the fd cache: %v", err)
+	}
+	if _, ok := db.fm.fdm.Cache[dataPath]; !ok {
+		t.Fatalf("fd for %s should be cached", dataPath)
+	}
+
+	manifest := &mergeManifest{
+		Status:            manifestStatusCommitted,
+		PendingOldFileIDs: []int64{0},
+	}
+	if _, err := writeMergeManifest(dir, manifest); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	if err := db.recoverMergeManifest(); err != nil {
+		t.Fatalf("recoverMergeManifest: %v", err)
+	}
+
+	if _, ok := db.fm.fdm.Cache[dataPath]; ok {
+		t.Errorf("cached fd for the removed file %s should have been closed", dataPath)
+	}
+}
+
+func TestRecoverMergeManifestRemovesOrphanTmpWithoutManifest(t *testing.T) {
+	dir := t.TempDir()
+
+	tmpPath := filepath.Join(dir, mergeManifestFileName+mergeManifestTempFileSuffix)
+	if err := os.WriteFile(tmpPath, []byte("partial"), 0o644); err != nil {
+		t.Fatalf("write manifest tmp: %v", err)
+	}
+
+	db := &DB{opt: Options{Dir: dir}}
+	if err := db.recoverMergeManifest(); err != nil {
+		t.Fatalf("recoverMergeManifest: %v", err)
+	}
+
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Errorf("orphan manifest temp file should be removed, stat err = %v", err)
+	}
+}
