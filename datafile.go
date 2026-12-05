@@ -57,10 +57,13 @@ func NewDataFile(path string, rwManager fileio.RWManager) *DataFile {
 // ReadEntry returns entry at the given off(offset).
 // payloadSize = bucketSize + keySize + valueSize
 func (df *DataFile) ReadEntry(off int, payloadSize int64) (e *core.Entry, err error) {
-	size := core.MaxEntryHeaderSize + payloadSize
-	// Since core.MaxEntryHeaderSize + payloadSize may be larger than the actual entry size, it needs to be calculated
-	if int64(off)+size > df.rwManager.Size() {
-		size = df.rwManager.Size() - int64(off)
+	if off < 0 || payloadSize < 0 || int64(off) >= df.rwManager.Size() {
+		return nil, ErrIndexOutOfBound
+	}
+	maxSize := df.rwManager.Size() - int64(off)
+	size := maxSize
+	if payloadSize <= maxSize-core.MaxEntryHeaderSize {
+		size = core.MaxEntryHeaderSize + payloadSize
 	}
 	buf := make([]byte, size)
 
@@ -72,6 +75,10 @@ func (df *DataFile) ReadEntry(off int, payloadSize int64) (e *core.Entry, err er
 	headerSize, err := e.ParseMeta(buf)
 	if err != nil {
 		return nil, err
+	}
+
+	if headerSize < 0 || payloadSize > int64(len(buf))-headerSize {
+		return nil, ErrIndexOutOfBound
 	}
 
 	// Remove the content after the Header
