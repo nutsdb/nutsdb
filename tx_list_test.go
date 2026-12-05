@@ -15,12 +15,14 @@
 package nutsdb
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nutsdb/nutsdb/internal/testutils"
+	"github.com/nutsdb/nutsdb/internal/ttl"
 	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -440,11 +442,11 @@ func TestTx_LRemByIndex(t *testing.T) {
 	})
 
 	// Calling LRemByIndex with a expired bucket name
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
 		txCreateBucket(t, db, DataStructureList, bucket, nil)
 		pushDataByValues(t, db, bucket, 0, true, 0)
 		txExpireList(t, db, bucket, testutils.GetTestBytes(0), 1, nil)
-		time.Sleep(3 * time.Second)
+		mc.AdvanceTime(2 * time.Second)
 		txLRemByIndex(t, db, bucket, testutils.GetTestBytes(0), ErrListNotFound)
 	})
 
@@ -463,7 +465,7 @@ func TestTx_ExpireList(t *testing.T) {
 	bucket := "bucket"
 
 	// Verify that the list with expiration time expires normally
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
 		txCreateBucket(t, db, DataStructureList, bucket, nil)
 		pushDataByStartEnd(t, db, bucket, 0, 0, 3, false)
 		txLRange(t, db, bucket, testutils.GetTestBytes(0), 0, -1, 4, [][]byte{
@@ -471,16 +473,16 @@ func TestTx_ExpireList(t *testing.T) {
 		}, nil)
 
 		txExpireList(t, db, bucket, testutils.GetTestBytes(0), 1, nil)
-		time.Sleep(time.Second)
+		mc.AdvanceTime(time.Second)
 		txLRange(t, db, bucket, testutils.GetTestBytes(0), 0, -1, 0, nil, ErrListNotFound)
 	})
 
 	// Verify that the list with persistent time
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
 		txCreateBucket(t, db, DataStructureList, bucket, nil)
 		pushDataByStartEnd(t, db, bucket, 0, 0, 3, false)
 		txExpireList(t, db, bucket, testutils.GetTestBytes(0), Persistent, nil)
-		time.Sleep(time.Second)
+		mc.AdvanceTime(time.Second)
 		txLRange(t, db, bucket, testutils.GetTestBytes(0), 0, -1, 4, [][]byte{
 			testutils.GetTestBytes(0), testutils.GetTestBytes(1), testutils.GetTestBytes(2), testutils.GetTestBytes(3),
 		}, nil)
@@ -516,7 +518,7 @@ func TestTx_GetListTTL(t *testing.T) {
 	bucket := "bucket"
 
 	// Verify TTL of list
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
 		txCreateBucket(t, db, DataStructureList, bucket, nil)
 		pushDataByStartEnd(t, db, bucket, 0, 0, 3, false)
 
@@ -524,8 +526,105 @@ func TestTx_GetListTTL(t *testing.T) {
 		txExpireList(t, db, bucket, testutils.GetTestBytes(0), uint32(1), nil)
 		txGetListTTL(t, db, bucket, testutils.GetTestBytes(0), uint32(1), nil)
 
-		time.Sleep(3 * time.Second)
+		mc.AdvanceTime(time.Second)
 		txGetListTTL(t, db, bucket, testutils.GetTestBytes(0), uint32(0), ErrListNotFound)
+	})
+}
+
+func TestTx_ExpireList_NoMutationOnViewOrRollback(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("k")
+
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+		}))
+
+		err := db.View(func(tx *Tx) error {
+			return tx.ExpireList(bucket, key, 1)
+		})
+		require.ErrorIs(t, err, ErrTxNotWritable)
+
+		rollbackErr := errors.New("rollback")
+		err = db.Update(func(tx *Tx) error {
+			require.NoError(t, tx.ExpireList(bucket, key, 1))
+			return rollbackErr
+		})
+		require.ErrorIs(t, err, rollbackErr)
+
+		b, err := db.bucketMgr.GetBucket(DataStructureList, bucket)
+		require.NoError(t, err)
+		db.mu.RLock()
+		l, exist := db.Index.List.exist(b.Id)
+		require.True(t, exist)
+		_, hasTTL := l.TTL[string(key)]
+		_, hasTS := l.TimeStamp[string(key)]
+		db.mu.RUnlock()
+		require.False(t, hasTTL)
+		require.False(t, hasTS)
+
+		mc.AdvanceTime(2 * time.Second)
+		txLSize(t, db, bucket, key, 2, nil)
+		txGetListTTL(t, db, bucket, key, 0, nil)
+
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.ExpireList(bucket, key, 5)
+		}))
+
+		db.mu.RLock()
+		memTTL := l.TTL[string(key)]
+		memTS := l.TimeStamp[string(key)]
+		db.mu.RUnlock()
+		require.Equal(t, uint32(5), memTTL)
+
+		fr, err := newFileRecovery(getDataPath(0, db.opt.Dir), db.opt.BufferSizeOfRecovery)
+		require.NoError(t, err)
+		defer func() { _ = fr.release() }()
+
+		var walTS uint64
+		foundExpireEntry := false
+		off := int64(0)
+		for off < fr.size {
+			entry, readErr := fr.readEntry(off)
+			if readErr != nil || entry == nil {
+				break
+			}
+			if entry.Meta.Ds == DataStructureList && entry.Meta.Flag == DataExpireListFlag && string(entry.Key) == string(key) {
+				walTS = entry.Meta.Timestamp
+				foundExpireEntry = true
+			}
+			off += entry.Size()
+		}
+		require.True(t, foundExpireEntry)
+		require.Equal(t, memTS, walTS)
+	})
+}
+
+func TestTx_ExpireList_SubSecondPrecision(t *testing.T) {
+	const bucket = "list-bucket"
+	key := []byte("subsecond-key")
+
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
+		mc.SetTime(((time.Now().UnixMilli() / 1000) * 1000) + 960)
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, key, []byte("v1"))
+		}))
+		txExpireList(t, db, bucket, key, 1, nil)
+
+		// Cross the Unix second boundary after 50ms: list must remain alive with TTL == 1.
+		mc.AdvanceTime(50 * time.Millisecond)
+		txLSize(t, db, bucket, key, 1, nil)
+		txGetListTTL(t, db, bucket, key, 1, nil)
+
+		mc.AdvanceTime(949 * time.Millisecond)
+		txLSize(t, db, bucket, key, 1, nil)
+		txGetListTTL(t, db, bucket, key, 1, nil)
+
+		mc.AdvanceTime(1 * time.Millisecond)
+		txGetListTTL(t, db, bucket, key, 0, ErrListNotFound)
+		txLRange(t, db, bucket, key, 0, -1, 0, nil, ErrListNotFound)
 	})
 }
 

@@ -16,6 +16,7 @@ package data_test
 
 import (
 	"bytes"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/nutsdb/nutsdb/internal/data"
 	"github.com/nutsdb/nutsdb/internal/testutils"
+	"github.com/nutsdb/nutsdb/internal/ttl"
 	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/stretchr/testify/require"
 )
@@ -379,11 +381,13 @@ func TestList_HeadTailBoundary(t *testing.T) {
 func TestList_PushTTL_ErrListNotFound(t *testing.T) {
 	r := require.New(t)
 	for _, listImpl := range []data.ListImplementationType{data.ListImplDoublyLinkedList, data.ListImplBTree} {
-		l := data.NewList(listImpl)
+		mc := ttl.NewMockClock(1_700_000_000_960)
+		l := data.NewList(listImpl, ttl.NewChecker(mc))
 		key := []byte("expire_list")
 		l.ExpireList(key, 1)
+		mc.AdvanceTime(50 * time.Millisecond)
 		r.False(l.IsExpire(string(key)))
-		<-time.After(1100 * time.Millisecond)
+		mc.AdvanceTime(950 * time.Millisecond)
 		r.True(l.IsExpire(string(key)))
 	}
 }
@@ -391,20 +395,123 @@ func TestList_PushTTL_ErrListNotFound(t *testing.T) {
 func TestList_ErrListNotFound(t *testing.T) {
 	r := require.New(t)
 	for _, listImpl := range []data.ListImplementationType{data.ListImplDoublyLinkedList, data.ListImplBTree} {
-		l := data.NewList(listImpl)
+		mc := ttl.NewMockClock(1_700_000_000_960)
+		l := data.NewList(listImpl, ttl.NewChecker(mc))
 		key := []byte("expire_list")
-		t.Log(key)
 		l.ExpireList(key, 1)
 		r.False(l.IsExpire(string(key)))
 		newKey := l.GeneratePushKey(key, true)
 		r.NoError(l.Push(string(newKey), core.NewRecord().WithKey(newKey), true))
-		<-time.After(1100 * time.Millisecond)
+		mc.AdvanceTime(1000 * time.Millisecond)
 		newKey = l.GeneratePushKey(key, true)
 		r.Equal(
 			data.ErrListNotFound,
 			l.Push(string(newKey), core.NewRecord().WithKey(newKey), true),
 		)
 	}
+}
+
+func TestList_TTL_MillisPrecisionAndLegacyCompat(t *testing.T) {
+	t.Run("subsecond boundary survival and ceiling GetListTTL", func(t *testing.T) {
+		r := require.New(t)
+		mc := ttl.NewMockClock(1_700_000_000_960)
+		l := data.NewList(data.ListImplDoublyLinkedList, ttl.NewChecker(mc))
+		key := []byte("k")
+		pushKey := l.GeneratePushKey(key, false)
+		r.NoError(l.Push(string(pushKey), core.NewRecord().WithKey(pushKey), false))
+
+		l.ExpireList(key, 1)
+		r.Equal(uint64(1_700_000_000_960), l.TimeStamp[string(key)])
+
+		mc.AdvanceTime(50 * time.Millisecond)
+		r.False(l.IsExpire(string(key)))
+		ttlSec, err := l.GetListTTL(string(key))
+		r.NoError(err)
+		r.Equal(uint32(1), ttlSec)
+
+		mc.AdvanceTime(949 * time.Millisecond)
+		r.False(l.IsExpire(string(key)))
+		ttlSec, err = l.GetListTTL(string(key))
+		r.NoError(err)
+		r.Equal(uint32(1), ttlSec)
+
+		mc.AdvanceTime(1 * time.Millisecond)
+		_, err = l.GetListTTL(string(key))
+		r.ErrorIs(err, data.ErrListNotFound)
+		_, err = l.Size(string(key))
+		r.ErrorIs(err, data.ErrListNotFound)
+	})
+
+	t.Run("backward clock and overflow boundaries", func(t *testing.T) {
+		r := require.New(t)
+		mc := ttl.NewMockClock(1_700_000_005_000)
+		l := data.NewList(data.ListImplDoublyLinkedList, ttl.NewChecker(mc))
+		key := []byte("backward")
+		l.ExpireList(key, 5)
+
+		mc.SetTime(1_700_000_000_000)
+		r.False(l.IsExpire(string(key)))
+		ttlSec, err := l.GetListTTL(string(key))
+		r.NoError(err)
+		r.Equal(uint32(10), ttlSec)
+
+		zeroClock := ttl.NewMockClock(0)
+		lMax := data.NewList(data.ListImplDoublyLinkedList, ttl.NewChecker(zeroClock))
+		lMax.TTL["overflow"] = math.MaxUint32
+		lMax.TimeStamp["overflow"] = math.MaxUint64
+		r.False(lMax.IsExpire("overflow"))
+		ttlSec, err = lMax.GetListTTL("overflow")
+		r.NoError(err)
+		r.Equal(uint32(math.MaxUint32), ttlSec)
+
+		r.False(data.IsListTTLExpired(0, 1_700_000_000_000, math.MaxUint64))
+		r.False(data.IsListTTLExpired(math.MaxUint32, 1_700_000_000_000, 1_700_000_000_000))
+		r.True(data.IsListTTLExpired(math.MaxUint32, 1000, 1000+uint64(math.MaxUint32)*1000))
+	})
+
+	t.Run("small synthetic MockClock epoch", func(t *testing.T) {
+		r := require.New(t)
+		mc := ttl.NewMockClock(1_000_000)
+		l := data.NewList(data.ListImplDoublyLinkedList, ttl.NewChecker(mc))
+		key := []byte("synthetic")
+		l.ExpireList(key, 2)
+
+		mc.AdvanceTime(1999 * time.Millisecond)
+		r.False(l.IsExpire(string(key)))
+		ttlSec, err := l.GetListTTL(string(key))
+		r.NoError(err)
+		r.Equal(uint32(1), ttlSec)
+
+		mc.AdvanceTime(1 * time.Millisecond)
+		r.True(l.IsExpire(string(key)))
+	})
+
+	t.Run("legacy second-precision timestamp compatibility", func(t *testing.T) {
+		r := require.New(t)
+		const refMillis uint64 = 1_700_000_005_000
+		r.Equal(uint64(1_700_000_000_000), data.NormalizeListTimestampMillis(1_700_000_000, refMillis))
+		r.Equal(uint64(1_700_000_000_960), data.NormalizeListTimestampMillis(1_700_000_000_960, refMillis))
+		r.Equal(uint64(1_000_000), data.NormalizeListTimestampMillis(1_000_000, refMillis))
+
+		mc := ttl.NewMockClock(int64(refMillis))
+		l := data.NewList(data.ListImplDoublyLinkedList, ttl.NewChecker(mc))
+		l.TTL["legacy"] = 10
+		l.TimeStamp["legacy"] = 1_700_000_000
+
+		r.False(l.IsExpire("legacy"))
+		ttlSec, err := l.GetListTTL("legacy")
+		r.NoError(err)
+		r.Equal(uint32(5), ttlSec)
+
+		mc.SetTime(1_700_000_009_999)
+		r.False(l.IsExpire("legacy"))
+		ttlSec, err = l.GetListTTL("legacy")
+		r.NoError(err)
+		r.Equal(uint32(1), ttlSec)
+
+		mc.SetTime(1_700_000_010_000)
+		r.True(l.IsExpire("legacy"))
+	})
 }
 
 func TestList_Push_Success(t *testing.T) {

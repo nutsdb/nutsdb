@@ -1282,7 +1282,10 @@ func (db *DB) buildListIdx(record *core.Record, entry *core.Entry) error {
 			timestamp = l.TimeStamp[listKey]
 			if restore && ttl > 0 {
 				isPush := meta.Flag == DataLPushFlag || meta.Flag == DataRPushFlag
-				if isPush && meta.Timestamp >= timestamp+uint64(ttl) {
+				refMillis := db.nowMillis()
+				expireTS := data.NormalizeListTimestampMillis(timestamp, refMillis)
+				pushTS := data.NormalizeListTimestampMillis(meta.Timestamp, refMillis)
+				if isPush && data.IsListTTLExpired(ttl, expireTS, pushTS) {
 					delete(l.Items, listKey)
 					delete(l.TTL, listKey)
 					delete(l.TimeStamp, listKey)
@@ -1440,6 +1443,19 @@ func (db *DB) sendToWriteCh(tx *Tx) (*request, error) {
 	req.IncrRef()     // for db write
 	db.writeCh <- req // Handled in doWrites.
 	return req, nil
+}
+
+func (db *DB) nowMillis() uint64 {
+	var ms int64
+	if db != nil && db.ttlService != nil {
+		ms = db.ttlService.NowMillis()
+	} else {
+		ms = time.Now().UnixMilli()
+	}
+	if ms < 0 {
+		return 0
+	}
+	return uint64(ms)
 }
 
 func (db *DB) checkListExpired() {

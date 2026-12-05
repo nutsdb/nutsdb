@@ -8,9 +8,9 @@ import (
 	"io"
 	"os"
 	"sort"
-	"time"
 
 	"github.com/nutsdb/nutsdb/internal/core"
+	"github.com/nutsdb/nutsdb/internal/data"
 	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/xujiajun/utils/strconv2"
 )
@@ -287,7 +287,7 @@ func (job *mergeV2Job) snapshotCollections() {
 
 	job.collectionLivePos = make(map[mergeFilePos]struct{})
 	job.listLiveTTL = make(map[mergeListTTLKey]mergeListTTLVal)
-	now := uint64(time.Now().Unix())
+	now := job.db.nowMillis()
 
 	recordPos := func(r *core.Record) {
 		if r == nil {
@@ -303,7 +303,7 @@ func (job *mergeV2Job) snapshotCollections() {
 		for key, items := range list.Items {
 			ttl, hasTTL := list.TTL[key]
 			// Read-only expiry check: do not mutate the index while snapshotting.
-			if hasTTL && ttl > 0 && list.TimeStamp[key]+uint64(ttl) <= now {
+			if hasTTL && data.IsListTTLExpired(ttl, list.TimeStamp[key], now) {
 				continue
 			}
 			for _, r := range items.All() {

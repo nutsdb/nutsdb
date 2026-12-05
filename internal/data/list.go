@@ -2,11 +2,39 @@ package data
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"github.com/nutsdb/nutsdb/internal/core"
+	"github.com/nutsdb/nutsdb/internal/ttl"
 	"github.com/nutsdb/nutsdb/internal/utils"
 )
+
+const (
+	legacySecondTimestampMin uint64 = 1e9
+	legacySecondTimestampMax uint64 = 1e11
+)
+
+// NormalizeListTimestampMillis converts legacy Unix-second timestamps in
+// [1e9, 1e11) to milliseconds when compared against a real millisecond clock
+// (>= 1e11). Millisecond timestamps and small synthetic MockClock epochs
+// (< 1e9) are returned unchanged.
+func NormalizeListTimestampMillis(ts, refMillis uint64) uint64 {
+	if ts >= legacySecondTimestampMin && ts < legacySecondTimestampMax && refMillis >= legacySecondTimestampMax {
+		return ts * 1000
+	}
+	return ts
+}
+
+// IsListTTLExpired reports whether a list TTL (in seconds) starting at
+// timestamp has expired at nowMillis without mutating any state.
+func IsListTTLExpired(ttl uint32, timestamp, nowMillis uint64) bool {
+	if ttl == 0 {
+		return false
+	}
+	ts := NormalizeListTimestampMillis(timestamp, nowMillis)
+	return nowMillis >= ts && nowMillis-ts >= uint64(ttl)*1000
+}
 
 var (
 	// ErrListNotFound is returned when the list not found.
@@ -123,21 +151,26 @@ var (
 
 // List represents the list.
 type List struct {
-	Items     map[string]ListStructure
-	TTL       map[string]uint32
-	TimeStamp map[string]uint64
-	Seq       map[string]*HeadTailSeq
-	ListImpl  ListImplementationType
+	Items      map[string]ListStructure
+	TTL        map[string]uint32
+	TimeStamp  map[string]uint64
+	Seq        map[string]*HeadTailSeq
+	ListImpl   ListImplementationType
+	ttlChecker *ttl.Checker
 }
 
-func NewList(listImpl ListImplementationType) *List {
-	return &List{
+func NewList(listImpl ListImplementationType, ttlCheckers ...*ttl.Checker) *List {
+	l := &List{
 		Items:     make(map[string]ListStructure),
 		TTL:       make(map[string]uint32),
 		TimeStamp: make(map[string]uint64),
 		Seq:       make(map[string]*HeadTailSeq),
 		ListImpl:  listImpl,
 	}
+	if len(ttlCheckers) > 0 {
+		l.ttlChecker = ttlCheckers[0]
+	}
+	return l
 }
 
 // CreateListStructure creates a new list storage structure based on configuration.
@@ -435,19 +468,30 @@ func (l *List) GetValidIndexes(key string, indexes []int) map[int]struct{} {
 	return idxes
 }
 
-func (l *List) IsExpire(key string) bool {
+func (l *List) nowMillis() uint64 {
+	var ms int64
+	if l != nil && l.ttlChecker != nil && l.ttlChecker.Clock != nil {
+		ms = l.ttlChecker.Clock.NowMillis()
+	} else {
+		ms = time.Now().UnixMilli()
+	}
+	if ms < 0 {
+		return 0
+	}
+	return uint64(ms)
+}
+
+func (l *List) isExpireAt(key string, nowMillis uint64) bool {
 	if l == nil {
 		return false
 	}
 
-	_, ok := l.TTL[key]
+	ttl, ok := l.TTL[key]
 	if !ok {
 		return false
 	}
 
-	now := time.Now().Unix()
-	timestamp := l.TimeStamp[key]
-	if l.TTL[key] > 0 && uint64(l.TTL[key])+timestamp > uint64(now) || l.TTL[key] == uint32(0) {
+	if !IsListTTLExpired(ttl, l.TimeStamp[key], nowMillis) {
 		return false
 	}
 
@@ -457,6 +501,10 @@ func (l *List) IsExpire(key string) bool {
 	delete(l.Seq, key)
 
 	return true
+}
+
+func (l *List) IsExpire(key string) bool {
+	return l.isExpireAt(key, l.nowMillis())
 }
 
 func (l *List) Size(key string) (int, error) {
@@ -479,7 +527,8 @@ func (l *List) IsEmpty(key string) (bool, error) {
 }
 
 func (l *List) GetListTTL(key string) (uint32, error) {
-	if l.IsExpire(key) {
+	now := l.nowMillis()
+	if l.isExpireAt(key, now) {
 		return 0, ErrListNotFound
 	}
 
@@ -489,15 +538,39 @@ func (l *List) GetListTTL(key string) (uint32, error) {
 		return 0, nil
 	}
 
-	now := time.Now().Unix()
-	remain := timestamp + uint64(ttl) - uint64(now)
+	ts := NormalizeListTimestampMillis(timestamp, now)
+	ttlMillis := uint64(ttl) * 1000
+	var remainingMillis uint64
+	if now >= ts {
+		elapsed := now - ts
+		if elapsed >= ttlMillis {
+			return 0, ErrListNotFound
+		}
+		remainingMillis = ttlMillis - elapsed
+	} else {
+		delta := ts - now
+		if delta > math.MaxUint64-ttlMillis {
+			remainingMillis = math.MaxUint64
+		} else {
+			remainingMillis = ttlMillis + delta
+		}
+	}
 
-	return uint32(remain), nil
+	var remainSeconds uint64
+	if remainingMillis > math.MaxUint64-999 {
+		remainSeconds = math.MaxUint64 / 1000
+	} else {
+		remainSeconds = (remainingMillis + 999) / 1000
+	}
+	if remainSeconds > math.MaxUint32 {
+		return math.MaxUint32, nil
+	}
+	return uint32(remainSeconds), nil
 }
 
 func (l *List) ExpireList(key []byte, ttl uint32) {
 	l.TTL[string(key)] = ttl
-	l.TimeStamp[string(key)] = uint64(time.Now().Unix())
+	l.TimeStamp[string(key)] = l.nowMillis()
 }
 
 func (l *List) GeneratePushKey(key []byte, isLeft bool) []byte {
