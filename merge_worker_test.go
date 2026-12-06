@@ -3,6 +3,7 @@ package nutsdb
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -437,4 +438,111 @@ func TestMergeWorker_StopTimeout(t *testing.T) {
 	if err != nil {
 		t.Logf("Stop returned error (expected for short timeout): %v", err)
 	}
+}
+
+func TestMergeWorker_TriggerMergeNoDeadlockOnConcurrentClose(t *testing.T) {
+	t.Run("standalone mergeWorker concurrent cancel", func(t *testing.T) {
+		opts := DefaultOptions
+		opts.Dir = filepath.Join(t.TempDir(), "nutsdb-test")
+		db, err := Open(opts)
+		require.NoError(t, err)
+		defer func() {
+			if !db.IsClose() {
+				require.NoError(t, db.Close())
+			}
+		}()
+
+		for i := 0; i < 25; i++ {
+			sm := NewStatusManager(DefaultStatusManagerConfig())
+			mw := newMergeWorker(db, sm, DefaultMergeConfig())
+			require.NoError(t, sm.RegisterComponent("MergeWorker", mw))
+			require.NoError(t, sm.Start())
+
+			startGate := make(chan struct{})
+			triggerDone := make(chan error, 1)
+			closeDone := make(chan error, 1)
+
+			go func() {
+				<-startGate
+				triggerDone <- mw.TriggerMerge()
+			}()
+			go func() {
+				<-startGate
+				closeDone <- sm.Close()
+			}()
+
+			close(startGate)
+
+			select {
+			case err := <-triggerDone:
+				if err != nil && !errors.Is(err, ErrDBClosed) && !errors.Is(err, ErrDontNeedMerge) {
+					t.Fatalf("iteration %d: unexpected TriggerMerge error: %v", i, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iteration %d: TriggerMerge deadlocked during StatusManager.Close", i)
+			}
+
+			select {
+			case err := <-closeDone:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iteration %d: StatusManager.Close timed out", i)
+			}
+		}
+	})
+
+	t.Run("full DB.Close concurrent with db.Merge", func(t *testing.T) {
+		for i := 0; i < 10; i++ {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.SegmentSize = 4 * 1024
+			opts.EnableMergeV2 = true
+			opts.SyncEnable = false
+
+			db, err := Open(opts)
+			require.NoError(t, err)
+
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.NewBucket(DataStructureBTree, "bucket1")
+			}))
+			val := bytes.Repeat([]byte("v"), 256)
+			for k := 0; k < 40; k++ {
+				key := []byte(fmt.Sprintf("k-%03d", k))
+				require.NoError(t, db.Update(func(tx *Tx) error {
+					return tx.Put("bucket1", key, val, 0)
+				}))
+			}
+
+			startGate := make(chan struct{})
+			mergeDone := make(chan error, 1)
+			closeDone := make(chan error, 1)
+
+			go func() {
+				<-startGate
+				mergeDone <- db.Merge()
+			}()
+			go func() {
+				<-startGate
+				closeDone <- db.Close()
+			}()
+
+			close(startGate)
+
+			select {
+			case err := <-mergeDone:
+				if err != nil && !errors.Is(err, ErrDBClosed) && !errors.Is(err, ErrDontNeedMerge) {
+					t.Fatalf("iteration %d: unexpected db.Merge error: %v", i, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iteration %d: db.Merge deadlocked during DB.Close", i)
+			}
+
+			select {
+			case err := <-closeDone:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iteration %d: DB.Close timed out", i)
+			}
+		}
+	})
 }
