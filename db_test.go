@@ -880,14 +880,32 @@ func TestDB_GetKeyNotFound(t *testing.T) {
 
 func TestDB_Backup(t *testing.T) {
 	opts := DefaultOptions
+	opts.Dir = ""
 	opts.SegmentSize = 8 * KB
 	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
 		writeBackupTestRecord(t, db)
 		backUpDir := filepath.Join(t.TempDir(), "nutsdb-backup")
 		require.NoError(t, db.Backup(backUpDir))
 		require.FileExists(t, filepath.Join(backUpDir, "0.dat"))
+		require.FileExists(t, filepath.Join(backUpDir, BucketStoreFileName))
 		require.NoFileExists(t, filepath.Join(backUpDir, FLockName))
 	})
+}
+
+func TestCopyDirSymlinkRoot(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "source")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "file"), []byte("content"), 0o600))
+	link := filepath.Join(t.TempDir(), "source-link")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "backup")
+	require.NoError(t, copyDir(link, dst, nil))
+	contents, err := os.ReadFile(filepath.Join(dst, "file"))
+	require.NoError(t, err)
+	require.Equal(t, "content", string(contents))
 }
 
 func TestCopyDirErrors(t *testing.T) {
@@ -909,6 +927,7 @@ func TestCopyDirErrors(t *testing.T) {
 
 func TestDB_BackupTarGZ(t *testing.T) {
 	opts := DefaultOptions
+	opts.Dir = ""
 	opts.SegmentSize = 8 * KB
 	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
 		writeBackupTestRecord(t, db)
@@ -922,8 +941,6 @@ func TestDB_BackupTarGZ(t *testing.T) {
 	})
 }
 
-// TestDB_BackupTarGZ_SkipsLockFile ensures the archive does not contain the
-// directory lock file, which is held open (and locked on Windows) by the DB.
 func writeBackupTestRecord(t *testing.T, db *DB) {
 	t.Helper()
 	const bucket = "backup-test"

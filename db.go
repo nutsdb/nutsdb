@@ -269,47 +269,60 @@ func copyDir(src, dst string, skip func(path string) bool) error {
 	if err := os.MkdirAll(dst, srcInfo.Mode()); err != nil {
 		return err
 	}
+	return copyDirContents(src, dst, skip)
+}
 
-	return filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+func copyDirContents(src, dst string, skip func(path string) bool) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		if skip != nil && skip(srcPath) {
+			continue
 		}
-		if path == src {
-			return nil
-		}
-		if !info.IsDir() && skip != nil && skip(path) {
-			return nil
-		}
-
-		rel, err := filepath.Rel(src, path)
+		dstPath := filepath.Join(dst, entry.Name())
+		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		dstPath := filepath.Join(dst, rel)
 		if info.IsDir() {
-			return os.MkdirAll(dstPath, info.Mode())
+			if err := os.MkdirAll(dstPath, info.Mode()); err != nil {
+				return err
+			}
+			if err := copyDirContents(srcPath, dstPath, skip); err != nil {
+				return err
+			}
+			continue
 		}
 
-		source, err := os.Open(path)
+		source, err := os.Open(srcPath)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = source.Close() }()
-
 		target, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
 		if err != nil {
+			_ = source.Close()
 			return err
 		}
 		_, copyErr := io.Copy(target, source)
-		closeErr := target.Close()
+		sourceCloseErr := source.Close()
+		targetCloseErr := target.Close()
 		if copyErr != nil {
 			return copyErr
 		}
-		if closeErr != nil {
-			return closeErr
+		if sourceCloseErr != nil {
+			return sourceCloseErr
 		}
-		return os.Chmod(dstPath, info.Mode())
-	})
+		if targetCloseErr != nil {
+			return targetCloseErr
+		}
+		if err := os.Chmod(dstPath, info.Mode()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close releases all db resources.
