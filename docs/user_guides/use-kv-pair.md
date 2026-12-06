@@ -2,6 +2,19 @@
 
 ## Basics
 
+Before writing to a bucket, create it once for the data structure you use. The key/value operations in this guide use `DataStructureBTree`:
+
+```go
+bucket := "bucket1"
+if err := db.Update(func(tx *nutsdb.Tx) error {
+    return tx.NewBucket(nutsdb.DataStructureBTree, bucket)
+}); err != nil {
+    log.Fatal(err)
+}
+```
+
+An existing bucket can be reused; it does not need to be created again for every operation.
+
 To save a key/value pair to a bucket, use the `tx.Put`:
 
 ```go
