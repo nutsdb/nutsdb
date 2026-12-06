@@ -15,17 +15,19 @@
 package nutsdb
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -877,27 +879,96 @@ func TestDB_GetKeyNotFound(t *testing.T) {
 }
 
 func TestDB_Backup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip()
-	}
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+	opts := DefaultOptions
+	opts.Dir = ""
+	opts.SegmentSize = 8 * KB
+	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+		writeBackupTestRecord(t, db)
 		backUpDir := filepath.Join(t.TempDir(), "nutsdb-backup")
 		require.NoError(t, db.Backup(backUpDir))
+		require.FileExists(t, filepath.Join(backUpDir, "0.dat"))
+		require.FileExists(t, filepath.Join(backUpDir, BucketStoreFileName))
+		require.NoFileExists(t, filepath.Join(backUpDir, FLockName))
 	})
 }
 
-func TestDB_BackupTarGZ(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip()
+func TestCopyDirSymlinkRoot(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "source")
+	require.NoError(t, os.Mkdir(src, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "file"), []byte("content"), 0o600))
+	link := filepath.Join(t.TempDir(), "source-link")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
-		backUpFile := filepath.Join(t.TempDir(), "nutsdb-backup", "backup.tar.gz")
 
-		_ = os.MkdirAll(filepath.Dir(backUpFile), os.ModePerm)
-		f, err := os.Create(backUpFile)
-		require.NoError(t, err)
-		require.NoError(t, db.BackupTarGZ(f))
+	dst := filepath.Join(t.TempDir(), "backup")
+	require.NoError(t, copyDir(link, dst, nil))
+	contents, err := os.ReadFile(filepath.Join(dst, "file"))
+	require.NoError(t, err)
+	require.Equal(t, "content", string(contents))
+}
+
+func TestCopyDirErrors(t *testing.T) {
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "backup")
+
+	require.Error(t, copyDir(filepath.Join(src, "missing"), dst, nil))
+
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+	require.Error(t, copyDir(src, filepath.Join(blocker, "backup"), nil))
+
+	sourceFile := filepath.Join(src, "entry")
+	require.NoError(t, os.WriteFile(sourceFile, []byte("content"), 0o600))
+	destination := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(destination, "entry"), 0o700))
+	require.Error(t, copyDir(src, destination, nil))
+}
+
+func TestDB_BackupTarGZ(t *testing.T) {
+	opts := DefaultOptions
+	opts.Dir = ""
+	opts.SegmentSize = 8 * KB
+	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+		writeBackupTestRecord(t, db)
+		var buf bytes.Buffer
+		require.NoError(t, db.BackupTarGZ(&buf))
+
+		files := readBackupTarGZ(t, &buf)
+		require.Contains(t, files, "0.dat")
+		require.NotEmpty(t, files["0.dat"])
+		require.NotContains(t, files, FLockName)
 	})
+}
+
+func writeBackupTestRecord(t *testing.T, db *DB) {
+	t.Helper()
+	const bucket = "backup-test"
+	txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+	txPut(t, db, bucket, []byte("key"), []byte("backup value"), Persistent, nil, nil)
+}
+
+func readBackupTarGZ(t *testing.T, compressed *bytes.Buffer) map[string][]byte {
+	t.Helper()
+	gz, err := gzip.NewReader(compressed)
+	require.NoError(t, err)
+	tr := tar.NewReader(gz)
+	files := make(map[string][]byte)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		contents, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		files[filepath.Base(hdr.Name)] = contents
+	}
+	require.NoError(t, gz.Close())
+	return files
 }
 
 // TestDB_Close_CompleteShutdownFlow tests the complete shutdown flow

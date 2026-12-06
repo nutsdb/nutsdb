@@ -242,15 +242,88 @@ func (db *DB) View(fn func(tx *Tx) error) error {
 // Backup copies the database to file directory at the given dir.
 func (db *DB) Backup(dir string) error {
 	return db.View(func(tx *Tx) error {
-		return filesystem.CopyDir(db.opt.Dir, dir)
+		return copyDir(db.opt.Dir, dir, func(path string) bool {
+			return filepath.Clean(path) == filepath.Join(filepath.Clean(db.opt.Dir), FLockName)
+		})
 	})
 }
 
 // BackupTarGZ Backup copy the database to writer.
 func (db *DB) BackupTarGZ(w io.Writer) error {
+	// The directory lock file is held open by this DB (and locked on Windows),
+	// so it must not be archived; reading it fails with a lock error there.
+	lockPath := filepath.Join(db.opt.Dir, FLockName)
+	skipLock := func(path string) bool {
+		return filepath.Clean(path) == filepath.Clean(lockPath)
+	}
 	return db.View(func(tx *Tx) error {
-		return utils.TarGZCompress(w, db.opt.Dir)
+		return utils.TarGZCompress(w, db.opt.Dir, skipLock)
 	})
+}
+
+// copyDir copies src recursively to dst, skipping files matched by skip.
+func copyDir(src, dst string, skip func(path string) bool) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, srcInfo.Mode()); err != nil {
+		return err
+	}
+	return copyDirContents(src, dst, skip)
+}
+
+func copyDirContents(src, dst string, skip func(path string) bool) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		if skip != nil && skip(srcPath) {
+			continue
+		}
+		dstPath := filepath.Join(dst, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(dstPath, info.Mode()); err != nil {
+				return err
+			}
+			if err := copyDirContents(srcPath, dstPath, skip); err != nil {
+				return err
+			}
+			continue
+		}
+
+		source, err := os.Open(srcPath)
+		if err != nil {
+			return err
+		}
+		target, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+		if err != nil {
+			_ = source.Close()
+			return err
+		}
+		_, copyErr := io.Copy(target, source)
+		sourceCloseErr := source.Close()
+		targetCloseErr := target.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if sourceCloseErr != nil {
+			return sourceCloseErr
+		}
+		if targetCloseErr != nil {
+			return targetCloseErr
+		}
+		if err := os.Chmod(dstPath, info.Mode()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close releases all db resources.
