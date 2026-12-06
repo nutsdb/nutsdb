@@ -281,10 +281,6 @@ MB，这个可以自己配置。但是一旦被设置，下次启动数据库也
 
 `EnableWatch` 表示是否启用监视功能。如果 `EnableWatch` 为 true，将启用监视功能。监视功能默认禁用。
 
-- Clock ttl.Clock
-
-`Clock` 为 TTL 计算提供时间操作。如果为 nil，默认使用 RealClock。
-
 
 
 #### 默认选项
@@ -312,7 +308,6 @@ var DefaultOptions = func() Options {
 		EnableMergeV2:             false,
 		ListImpl:                  ListImplementationType(ListImplBTree),
 		EnableWatch:               false,
-		Clock:                     ttl.NewRealClock(),
 	}
 }()
 ```
