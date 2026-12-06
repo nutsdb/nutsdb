@@ -4427,3 +4427,148 @@ func TestDB_OpenFailsOnSealedDataFileCrcError(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), ErrCrc.Error())
 }
+
+func TestDB_RecoverUncommittedTxBeforeRotation(t *testing.T) {
+	const bucket = "bucket"
+
+	makeCutEntry := func(key string, val []byte) *core.Entry {
+		return &core.Entry{
+			Key:   []byte(key),
+			Value: val,
+			Meta: core.NewMetaData().
+				WithBucketId(1).
+				WithKeySize(uint32(len(key))).
+				WithValueSize(uint32(len(val))).
+				WithStatus(UnCommitted).
+				WithFlag(DataSetFlag).
+				WithTxID(999).
+				WithDs(DataStructureBTree),
+		}
+	}
+
+	prepareCrashDir := func(t *testing.T, name string, buildCutEntry func(tailOff, segSize int64) *core.Entry, createEmptyNextFile bool) (Options, []byte) {
+		t.Helper()
+		opts := DefaultOptions
+		opts.Dir = filepath.Join(t.TempDir(), name)
+		opts.SegmentSize = 8 * KB
+		opts.EnableHintFile = false
+
+		db, err := Open(opts)
+		require.NoError(t, err)
+		txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+		txPut(t, db, bucket, []byte("k0"), []byte("v0"), Persistent, nil, nil)
+		require.NoError(t, db.Close())
+
+		activePath := getDataPath(0, opts.Dir)
+		fr, err := newFileRecovery(activePath, 4*KB)
+		require.NoError(t, err)
+		var tailOff int64
+		for {
+			entry, rerr := fr.readEntry(tailOff)
+			if rerr != nil || entry == nil {
+				break
+			}
+			tailOff += entry.Size()
+		}
+		require.NoError(t, fr.release())
+
+		cutEntry := buildCutEntry(tailOff, opts.SegmentSize)
+		cutBytes := cutEntry.Encode()
+		require.LessOrEqual(t, tailOff+int64(len(cutBytes)), opts.SegmentSize)
+
+		fd, err := os.OpenFile(activePath, os.O_RDWR, 0644)
+		require.NoError(t, err)
+		_, err = fd.WriteAt(cutBytes, tailOff)
+		require.NoError(t, err)
+		require.NoError(t, fd.Sync())
+		require.NoError(t, fd.Close())
+
+		if createEmptyNextFile {
+			nextPath := getDataPath(1, opts.Dir)
+			require.NoError(t, os.WriteFile(nextPath, make([]byte, opts.SegmentSize), 0644))
+		}
+
+		return opts, cutEntry.Key
+	}
+
+	verifyRecoveryAndNextUpdate := func(t *testing.T, opts Options, cutKey []byte, puts [][2]string) {
+		t.Helper()
+		db, err := Open(opts)
+		require.NoError(t, err)
+		txGet(t, db, bucket, []byte("k0"), []byte("v0"), nil)
+		txGet(t, db, bucket, cutKey, nil, ErrKeyNotFound)
+
+		err = db.Update(func(tx *Tx) error {
+			for _, kv := range puts {
+				if err := tx.Put(bucket, []byte(kv[0]), []byte(kv[1]), Persistent); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		db, err = Open(opts)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, db.Close())
+		}()
+		txGet(t, db, bucket, []byte("k0"), []byte("v0"), nil)
+		txGet(t, db, bucket, cutKey, nil, ErrKeyNotFound)
+		for _, kv := range puts {
+			txGet(t, db, bucket, []byte(kv[0]), []byte(kv[1]), nil)
+		}
+	}
+
+	standardCut := func(_, _ int64) *core.Entry {
+		return makeCutEntry("cut-0", bytes.Repeat([]byte("c"), 128))
+	}
+
+	t.Run("before_new_file_single_put", func(t *testing.T) {
+		opts, cutKey := prepareCrashDir(t, "before-new-file-single", standardCut, false)
+		verifyRecoveryAndNextUpdate(t, opts, cutKey, [][2]string{{"new-0", "v-new-0"}})
+	})
+
+	t.Run("before_new_file_multi_put", func(t *testing.T) {
+		opts, cutKey := prepareCrashDir(t, "before-new-file-multi", standardCut, false)
+		verifyRecoveryAndNextUpdate(t, opts, cutKey, [][2]string{{"new-0", "v-new-0"}, {"new-1", "v-new-1"}})
+	})
+
+	t.Run("before_new_file_tight_tail", func(t *testing.T) {
+		opts, cutKey := prepareCrashDir(t, "before-new-file-tight-tail", func(tailOff, segSize int64) *core.Entry {
+			remaining := segSize - tailOff
+			valLen := int(remaining) - core.MinEntryHeaderSize - len("cut-0") - 4
+			var entry *core.Entry
+			for i := 0; i < 16; i++ {
+				require.Greater(t, valLen, 0)
+				entry = makeCutEntry("cut-0", bytes.Repeat([]byte("t"), valLen))
+				leftover := remaining - int64(len(entry.Encode()))
+				if leftover >= 0 && leftover < core.MinEntryHeaderSize {
+					break
+				}
+				if leftover < 0 {
+					valLen += int(leftover)
+				} else {
+					valLen += int(leftover) - 4
+				}
+			}
+			leftover := remaining - int64(len(entry.Encode()))
+			require.GreaterOrEqual(t, leftover, int64(0))
+			require.Less(t, leftover, int64(core.MinEntryHeaderSize))
+			return entry
+		}, false)
+		verifyRecoveryAndNextUpdate(t, opts, cutKey, [][2]string{{"new-0", "v-new-0"}})
+	})
+
+	t.Run("after_empty_new_file", func(t *testing.T) {
+		t.Run("single_put", func(t *testing.T) {
+			opts, cutKey := prepareCrashDir(t, "after-empty-new-file-single", standardCut, true)
+			verifyRecoveryAndNextUpdate(t, opts, cutKey, [][2]string{{"new-0", "v-new-0"}})
+		})
+		t.Run("multi_put", func(t *testing.T) {
+			opts, cutKey := prepareCrashDir(t, "after-empty-new-file-multi", standardCut, true)
+			verifyRecoveryAndNextUpdate(t, opts, cutKey, [][2]string{{"new-0", "v-new-0"}, {"new-1", "v-new-1"}})
+		})
+	})
+}

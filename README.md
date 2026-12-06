@@ -97,10 +97,10 @@ NutsDB introduces **Merge V2** and **HintFile** features to significantly improv
 
 #### How It Works
 
-1. **Preparation Phase**: Enumerates files and validates merge state
-2. **Rewrite Phase**: Processes data files and rewrites valid entries to new merge files
-3. **Commit Phase**: Updates in-memory indexes and writes hint files
-4. **Finalization**: Ensures all data is persisted and cleans up old files
+1. **Preparation Phase**: Recovers any leftover manifest, enumerates files, rotates the active file, and snapshots live collections
+2. **Rewrite & Hint Phase**: Rewrites valid entries to new merge files and writes their hint files
+3. **Finalization**: Flushes and syncs merge data/hint files and directory metadata before committing
+4. **Commit & Cleanup**: Durably commits the merge manifest, repoints in-memory indexes, and removes old files
 
 #### File ID Strategy
 
