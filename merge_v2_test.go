@@ -3949,10 +3949,12 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 			opts.RWMode = FileIO
 			opts.SyncEnable = false
 
+			mc := ttl.NewMockClock(((time.Now().UnixMilli() / 1000) * 1000) + 960)
 			db, err := Open(opts)
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			db.ttlService.SetClock(mc)
 			defer func() {
 				if db != nil {
 					_ = db.Close()
@@ -3972,7 +3974,7 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 				t.Fatalf("seed expired list: %v", err)
 			}
 			if err := db.Update(func(tx *Tx) error {
-				return tx.ExpireList(bucket, expiredKey, 2)
+				return tx.ExpireList(bucket, expiredKey, 1)
 			}); err != nil {
 				t.Fatalf("expire list: %v", err)
 			}
@@ -3989,7 +3991,7 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 				t.Fatalf("seed recreated list: %v", err)
 			}
 			if err := db.Update(func(tx *Tx) error {
-				return tx.ExpireList(bucket, recreatedKey, 2)
+				return tx.ExpireList(bucket, recreatedKey, 1)
 			}); err != nil {
 				t.Fatalf("expire recreated list: %v", err)
 			}
@@ -4000,7 +4002,9 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 
 			runMergeV2Job(t, db, nil)
 
-			// Both lists are still alive right after the merge.
+			// Advance past the Unix second boundary (at ...960ms + 50ms): both lists
+			// must still be alive under millisecond precision.
+			mc.AdvanceTime(50 * time.Millisecond)
 			if err := db.View(func(tx *Tx) error {
 				if size, err := tx.LSize(bucket, expiredKey); err != nil || size != 3 {
 					return fmt.Errorf("expired list size = %d, err = %v; want 3", size, err)
@@ -4015,7 +4019,7 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 
 			// Let both TTLs lapse, then re-create the second list. The
 			// re-creation push lands in the active file.
-			time.Sleep(2500 * time.Millisecond)
+			mc.AdvanceTime(1050 * time.Millisecond)
 			if err := db.Update(func(tx *Tx) error {
 				_, _ = tx.LSize(bucket, recreatedKey) // clears the expired TTL so RPush starts fresh
 				return tx.RPush(bucket, recreatedKey, []byte("new"))
@@ -4032,6 +4036,7 @@ func TestMergeV2ListTTLReplayAfterExpiry(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
+			db.ttlService.SetClock(mc)
 
 			if err := db.View(func(tx *Tx) error {
 				if _, err := tx.LSize(bucket, expiredKey); !errors.Is(err, ErrListNotFound) {
@@ -4065,10 +4070,12 @@ func TestListTTLRefreshAcrossReopen(t *testing.T) {
 	opts.Dir = t.TempDir()
 	opts.SyncEnable = false
 
+	mc := ttl.NewMockClock(((time.Now().UnixMilli() / 1000) * 1000) + 960)
 	db, err := Open(opts)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	db.ttlService.SetClock(mc)
 	defer func() {
 		if db != nil {
 			_ = db.Close()
@@ -4086,7 +4093,7 @@ func TestListTTLRefreshAcrossReopen(t *testing.T) {
 		t.Fatalf("seed list: %v", err)
 	}
 	if err := db.Update(func(tx *Tx) error {
-		return tx.ExpireList(bucket, key, 2)
+		return tx.ExpireList(bucket, key, 1)
 	}); err != nil {
 		t.Fatalf("set first TTL: %v", err)
 	}
@@ -4102,7 +4109,7 @@ func TestListTTLRefreshAcrossReopen(t *testing.T) {
 	}
 
 	// Reopen after the first deadline but inside the refreshed one.
-	time.Sleep(2500 * time.Millisecond)
+	mc.AdvanceTime(1500 * time.Millisecond)
 	if err := db.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
@@ -4112,6 +4119,7 @@ func TestListTTLRefreshAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
+	db.ttlService.SetClock(mc)
 
 	if err := db.View(func(tx *Tx) error {
 		items, err := tx.LRange(bucket, key, 0, -1)
@@ -4951,10 +4959,12 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 			opts.RWMode = FileIO
 			opts.SyncEnable = false
 
+			mc := ttl.NewMockClock(((time.Now().UnixMilli() / 1000) * 1000) + 960)
 			db, err := Open(opts)
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			db.ttlService.SetClock(mc)
 			defer func() {
 				if db != nil {
 					_ = db.Close()
@@ -4973,7 +4983,7 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 				t.Fatalf("seed trailing list: %v", err)
 			}
 			if err := db.Update(func(tx *Tx) error {
-				return tx.ExpireList(bucket, expiredWithTrailingPush, 2)
+				return tx.ExpireList(bucket, expiredWithTrailingPush, 1)
 			}); err != nil {
 				t.Fatalf("expire trailing list: %v", err)
 			}
@@ -4989,7 +4999,7 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 				t.Fatalf("seed simple list: %v", err)
 			}
 			if err := db.Update(func(tx *Tx) error {
-				return tx.ExpireList(bucket, expiredSimple, 2)
+				return tx.ExpireList(bucket, expiredSimple, 1)
 			}); err != nil {
 				t.Fatalf("expire simple list: %v", err)
 			}
@@ -4999,7 +5009,7 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 			})
 
 			// Let both lists expire before merge without reading them first.
-			time.Sleep(2500 * time.Millisecond)
+			mc.AdvanceTime(1100 * time.Millisecond)
 
 			if err := db.Merge(); err != nil {
 				t.Fatalf("merge v2: %v", err)
@@ -5042,6 +5052,7 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
+			db.ttlService.SetClock(mc)
 
 			if err := db.View(func(tx *Tx) error {
 				for _, k := range [][]byte{expiredWithTrailingPush, expiredSimple} {
@@ -5054,5 +5065,238 @@ func TestMergeV2ExpiredListBeforeMerge(t *testing.T) {
 				t.Fatalf("verify after reopen: %v", err)
 			}
 		})
+	}
+}
+
+func TestListLegacySecondTimestampReplayAndMerge(t *testing.T) {
+	const bucket = "list-bucket"
+	baseSec := uint64(time.Now().Unix())
+
+	liveKey := []byte("legacy-live")
+	recreatedKey := []byte("legacy-recreated")
+	expiredBeforeOpenKey := []byte("legacy-expired-open")
+	expiredBeforeMergeKey := []byte("legacy-expired-merge")
+
+	mergeModes := []struct {
+		name          string
+		enableMergeV2 bool
+	}{
+		{name: "merge-v1", enableMergeV2: false},
+		{name: "merge-v2", enableMergeV2: true},
+	}
+
+	for _, mm := range mergeModes {
+		for _, idxMode := range []EntryIdxMode{HintKeyAndRAMIdxMode, HintKeyValAndRAMIdxMode} {
+			modeName := "hint-key-only"
+			if idxMode == HintKeyValAndRAMIdxMode {
+				modeName = "hint-key-val"
+			}
+			t.Run(mm.name+"/"+modeName, func(t *testing.T) {
+				opts := DefaultOptions
+				opts.Dir = t.TempDir()
+				opts.SegmentSize = 8 * 1024
+				opts.EnableMergeV2 = mm.enableMergeV2
+				opts.EnableHintFile = true
+				opts.EntryIdxMode = idxMode
+				opts.RWMode = FileIO
+				opts.SyncEnable = false
+
+				db, err := Open(opts)
+				if err != nil {
+					t.Fatalf("open init db: %v", err)
+				}
+				if err := db.Update(func(tx *Tx) error {
+					return tx.NewBucket(DataStructureList, bucket)
+				}); err != nil {
+					_ = db.Close()
+					t.Fatalf("create bucket: %v", err)
+				}
+				b, err := db.bucketMgr.GetBucket(DataStructureList, bucket)
+				if err != nil {
+					_ = db.Close()
+					t.Fatalf("get bucket: %v", err)
+				}
+				bucketID := b.Id
+				if err := db.Close(); err != nil {
+					t.Fatalf("close init db: %v", err)
+				}
+
+				legacyEntries := []*core.Entry{
+					createTestEntry(bucketID, utils.EncodeListKey(liveKey, data.InitialListSeq+1), []byte("v1"), DataRPushFlag, Committed, Persistent, baseSec, 10, DataStructureList),
+					createTestEntry(bucketID, liveKey, []byte("60"), DataExpireListFlag, Committed, Persistent, baseSec, 11, DataStructureList),
+					createTestEntry(bucketID, utils.EncodeListKey(liveKey, data.InitialListSeq+2), []byte("v2"), DataRPushFlag, Committed, Persistent, baseSec+2, 12, DataStructureList),
+
+					createTestEntry(bucketID, utils.EncodeListKey(recreatedKey, data.InitialListSeq+1), []byte("old"), DataRPushFlag, Committed, Persistent, baseSec-10, 13, DataStructureList),
+					createTestEntry(bucketID, recreatedKey, []byte("2"), DataExpireListFlag, Committed, Persistent, baseSec-10, 14, DataStructureList),
+					createTestEntry(bucketID, utils.EncodeListKey(recreatedKey, data.InitialListSeq+2), []byte("fresh"), DataRPushFlag, Committed, Persistent, baseSec-5, 15, DataStructureList),
+
+					createTestEntry(bucketID, utils.EncodeListKey(expiredBeforeOpenKey, data.InitialListSeq+1), []byte("gone"), DataRPushFlag, Committed, Persistent, baseSec-10, 16, DataStructureList),
+					createTestEntry(bucketID, expiredBeforeOpenKey, []byte("2"), DataExpireListFlag, Committed, Persistent, baseSec-10, 17, DataStructureList),
+
+					createTestEntry(bucketID, utils.EncodeListKey(expiredBeforeMergeKey, data.InitialListSeq+1), []byte("expire-later"), DataRPushFlag, Committed, Persistent, baseSec, 18, DataStructureList),
+					createTestEntry(bucketID, expiredBeforeMergeKey, []byte("10"), DataExpireListFlag, Committed, Persistent, baseSec, 19, DataStructureList),
+				}
+
+				f, err := os.OpenFile(getDataPath(0, opts.Dir), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+				if err != nil {
+					t.Fatalf("open 0.dat for write: %v", err)
+				}
+				for _, e := range legacyEntries {
+					if _, err := f.Write(e.Encode()); err != nil {
+						_ = f.Close()
+						t.Fatalf("write legacy entry: %v", err)
+					}
+				}
+				if err := f.Close(); err != nil {
+					t.Fatalf("close 0.dat: %v", err)
+				}
+
+				mc := ttl.NewMockClock(int64((baseSec + 5) * 1000))
+				db, err = Open(opts)
+				if err != nil {
+					t.Fatalf("open legacy db: %v", err)
+				}
+				db.ttlService.SetClock(mc)
+				defer func() {
+					if db != nil {
+						_ = db.Close()
+					}
+				}()
+
+				if err := db.View(func(tx *Tx) error {
+					items, err := tx.LRange(bucket, liveKey, 0, -1)
+					if err != nil {
+						return fmt.Errorf("LRange live before merge: %w", err)
+					}
+					if len(items) != 2 || !bytes.Equal(items[0], []byte("v1")) || !bytes.Equal(items[1], []byte("v2")) {
+						return fmt.Errorf("live before merge = %q, want [v1 v2]", items)
+					}
+					ttlSec, err := tx.GetListTTL(bucket, liveKey)
+					if err != nil || ttlSec != 55 {
+						return fmt.Errorf("live GetListTTL before merge = %d, err = %v; want 55", ttlSec, err)
+					}
+
+					recItems, err := tx.LRange(bucket, recreatedKey, 0, -1)
+					if err != nil {
+						return fmt.Errorf("LRange recreated before merge: %w", err)
+					}
+					if len(recItems) != 1 || !bytes.Equal(recItems[0], []byte("fresh")) {
+						return fmt.Errorf("recreated before merge = %q, want [fresh]", recItems)
+					}
+					recTTL, err := tx.GetListTTL(bucket, recreatedKey)
+					if err != nil || recTTL != 0 {
+						return fmt.Errorf("recreated GetListTTL = %d, err = %v; want 0", recTTL, err)
+					}
+
+					if _, err := tx.LSize(bucket, expiredBeforeOpenKey); !errors.Is(err, ErrListNotFound) {
+						return fmt.Errorf("expiredBeforeOpen LSize = %v, want ErrListNotFound", err)
+					}
+
+					expTTL, err := tx.GetListTTL(bucket, expiredBeforeMergeKey)
+					if err != nil || expTTL != 5 {
+						return fmt.Errorf("expiredBeforeMerge GetListTTL = %d, err = %v; want 5", expTTL, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("verify replay: %v", err)
+				}
+
+				// Advance past expiredBeforeMergeKey's 10s TTL without reading it.
+				mc.AdvanceTime(5 * time.Second)
+
+				db.mu.RLock()
+				l, exist := db.Index.List.exist(bucketID)
+				if !exist {
+					db.mu.RUnlock()
+					t.Fatal("expected list index to exist")
+				}
+				if _, ok := l.Items[string(expiredBeforeMergeKey)]; !ok {
+					db.mu.RUnlock()
+					t.Fatal("expected expiredBeforeMergeKey to remain uncollected until merge")
+				}
+				db.mu.RUnlock()
+
+				seedMergeV2Fillers(t, db, 16, func(tx *Tx, k, v []byte) error {
+					return tx.RPush(bucket, k, v)
+				})
+
+				if err := db.Merge(); err != nil {
+					t.Fatalf("merge: %v", err)
+				}
+
+				userIDs, mergeIDs, err := enumerateDataFileIDs(opts.Dir)
+				if err != nil {
+					t.Fatalf("enumerateDataFileIDs: %v", err)
+				}
+				allIDs := append(userIDs, mergeIDs...)
+				for _, fid := range allIDs {
+					fr, err := newFileRecovery(getDataPath(fid, opts.Dir), opts.BufferSizeOfRecovery)
+					if err != nil {
+						t.Fatalf("open data file %d: %v", fid, err)
+					}
+					off := int64(0)
+					for off < fr.size {
+						entry, err := fr.readEntry(off)
+						if err != nil || entry == nil {
+							break
+						}
+						if bytes.Contains(entry.Key, expiredBeforeMergeKey) || bytes.Contains(entry.Key, expiredBeforeOpenKey) {
+							_ = fr.release()
+							t.Fatalf("expired legacy list entry (%q) leaked into file %d", entry.Key, fid)
+						}
+						off += entry.Size()
+					}
+					_ = fr.release()
+				}
+
+				if err := db.Close(); err != nil {
+					t.Fatalf("close merged db: %v", err)
+				}
+				db = nil
+
+				db, err = Open(opts)
+				if err != nil {
+					t.Fatalf("reopen merged db: %v", err)
+				}
+				db.ttlService.SetClock(mc)
+
+				if err := db.View(func(tx *Tx) error {
+					for _, k := range [][]byte{expiredBeforeMergeKey, expiredBeforeOpenKey} {
+						if _, err := tx.LSize(bucket, k); !errors.Is(err, ErrListNotFound) {
+							return fmt.Errorf("%s after reopen: err = %v, want ErrListNotFound", k, err)
+						}
+					}
+					recItems, err := tx.LRange(bucket, recreatedKey, 0, -1)
+					if err != nil || len(recItems) != 1 || !bytes.Equal(recItems[0], []byte("fresh")) {
+						return fmt.Errorf("recreated after reopen = %q, err = %v; want [fresh]", recItems, err)
+					}
+					recTTL, err := tx.GetListTTL(bucket, recreatedKey)
+					if err != nil || recTTL != 0 {
+						return fmt.Errorf("recreated GetListTTL after reopen = %d, err = %v; want 0", recTTL, err)
+					}
+					items, err := tx.LRange(bucket, liveKey, 0, -1)
+					if err != nil || len(items) != 2 || !bytes.Equal(items[0], []byte("v1")) || !bytes.Equal(items[1], []byte("v2")) {
+						return fmt.Errorf("live after reopen = %q, err = %v; want [v1 v2]", items, err)
+					}
+					ttlSec, err := tx.GetListTTL(bucket, liveKey)
+					if err != nil || ttlSec != 50 {
+						return fmt.Errorf("live GetListTTL after reopen = %d, err = %v; want 50", ttlSec, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("verify after merge reopen: %v", err)
+				}
+
+				// At (baseSec + 59)*1000 + 999 (1ms remaining), live list must still be alive.
+				mc.AdvanceTime(49_999 * time.Millisecond)
+				txLSize(t, db, bucket, liveKey, 2, nil)
+				txGetListTTL(t, db, bucket, liveKey, 1, nil)
+
+				// At (baseSec + 60)*1000, live list must expire cleanly.
+				mc.AdvanceTime(1 * time.Millisecond)
+				txGetListTTL(t, db, bucket, liveKey, 0, ErrListNotFound)
+				txLSize(t, db, bucket, liveKey, 0, ErrListNotFound)
+			})
+		}
 	}
 }

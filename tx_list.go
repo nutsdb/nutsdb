@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/nutsdb/nutsdb/internal/data"
 	"github.com/nutsdb/nutsdb/internal/utils"
@@ -96,7 +95,7 @@ func (tx *Tx) RPeek(bucket string, key []byte) ([]byte, error) {
 // push sets values for list stored in the bucket at given bucket, key, flag and values.
 func (tx *Tx) push(bucket string, key []byte, flag uint16, values ...[]byte) error {
 	for _, value := range values {
-		err := tx.put(bucket, key, value, Persistent, flag, uint64(time.Now().Unix()), DataStructureList)
+		err := tx.put(bucket, key, value, Persistent, flag, tx.db.nowMillis(), DataStructureList)
 		if err != nil {
 			return err
 		}
@@ -469,23 +468,12 @@ func (tx *Tx) ExpireList(bucket string, key []byte, ttl uint32) error {
 		return err
 	}
 
-	var (
-		bucketId = b.Id
-		l        *data.List
-		exist    bool
-	)
-
-	if l, exist = tx.db.Index.List.exist(bucketId); !exist {
+	if _, exist := tx.db.Index.List.exist(b.Id); !exist {
 		return ErrBucket
 	}
 
-	l.ExpireList(key, ttl)
 	ttls := strconv2.Int64ToStr(int64(ttl))
-	err = tx.push(bucket, key, DataExpireListFlag, []byte(ttls))
-	if err != nil {
-		return err
-	}
-	return nil
+	return tx.push(bucket, key, DataExpireListFlag, []byte(ttls))
 }
 
 func (tx *Tx) CheckExpire(bucket string, key []byte) bool {

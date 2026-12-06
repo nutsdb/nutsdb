@@ -360,16 +360,16 @@ func (db *DB) isPendingZSetEntry(entry *core.Entry, fid int64, off uint64) bool 
 	return float64(node.score) == score && node.record.FileID == fid && node.record.DataPos == off
 }
 
-func isListKeyExpiredReadOnly(list *data.List, key string, now uint64) bool {
+func isListKeyExpiredReadOnly(list *data.List, key string, nowMillis uint64) bool {
 	ttl, hasTTL := list.TTL[key]
-	return hasTTL && ttl > 0 && list.TimeStamp[key]+uint64(ttl) <= now
+	return hasTTL && data.IsListTTLExpired(ttl, list.TimeStamp[key], nowMillis)
 }
 
 func (db *DB) isPendingListEntry(entry *core.Entry, fid int64, off uint64) bool {
 	var userKeyStr string
 	var curSeq uint64
 	var userKey []byte
-	now := uint64(time.Now().Unix())
+	now := db.nowMillis()
 
 	if entry.Meta.Flag == DataExpireListFlag {
 		userKeyStr = string(entry.Key)

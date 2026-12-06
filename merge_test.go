@@ -1210,6 +1210,9 @@ func TestIsPendingListEntrySkipsExpiredListReadOnly(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
+	mc := ttl.NewMockClock(1_700_000_000_000)
+	db.ttlService.SetClock(mc)
+
 	require.NoError(t, db.Update(func(tx *Tx) error {
 		return tx.NewBucket(DataStructureList, bucket)
 	}))
@@ -1227,7 +1230,7 @@ func TestIsPendingListEntrySkipsExpiredListReadOnly(t *testing.T) {
 	list, exist := db.Index.List.exist(b.Id)
 	require.True(t, exist)
 	// Force the list past its expiration without reading it (avoiding lazy deletion).
-	expiredTS := uint64(time.Now().Unix()) - 10
+	expiredTS := uint64(mc.NowMillis()) - 10_000
 	list.TimeStamp[string(key)] = expiredTS
 	items := list.Items[string(key)]
 	require.NotNil(t, items)
@@ -1304,6 +1307,29 @@ func TestIsPendingListEntrySkipsExpiredListReadOnly(t *testing.T) {
 		},
 	}
 	require.False(t, db.isPendingListEntry(shortPushKey, rec.FileID, rec.DataPos))
+
+	// Legacy second-precision expired timestamp must also be skipped read-only.
+	legacyExpiredTS := uint64(mc.NowSeconds()) - 10
+	db.mu.RUnlock()
+	db.mu.Lock()
+	list.TimeStamp[string(key)] = legacyExpiredTS
+	db.mu.Unlock()
+	db.mu.RLock()
+
+	legacyExpireEntry := &core.Entry{
+		Key:   key,
+		Value: []byte("1"),
+		Meta: &core.MetaData{
+			BucketId:  b.Id,
+			Flag:      DataExpireListFlag,
+			Ds:        DataStructureList,
+			Timestamp: legacyExpiredTS,
+		},
+	}
+	require.False(t, db.isPendingListEntry(pushEntry, rec.FileID, rec.DataPos))
+	require.False(t, db.isPendingListEntry(legacyExpireEntry, rec.FileID, rec.DataPos))
+	require.Contains(t, list.Items, string(key))
+	require.Equal(t, legacyExpiredTS, list.TimeStamp[string(key)])
 }
 
 func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
@@ -1330,8 +1356,10 @@ func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
 			opts.RWMode = FileIO
 			opts.SyncEnable = false
 
+			mc := ttl.NewMockClock(((time.Now().UnixMilli() / 1000) * 1000) + 960)
 			db, err := Open(opts)
 			require.NoError(t, err)
+			db.ttlService.SetClock(mc)
 			defer func() {
 				if db != nil {
 					_ = db.Close()
@@ -1345,7 +1373,7 @@ func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
 				return tx.RPush(bucket, key, []byte("a"), []byte("b"))
 			}))
 			require.NoError(t, db.Update(func(tx *Tx) error {
-				return tx.ExpireList(bucket, key, 2)
+				return tx.ExpireList(bucket, key, 1)
 			}))
 			require.NoError(t, db.Update(func(tx *Tx) error {
 				return tx.RPush(bucket, key, []byte("c"))
@@ -1356,7 +1384,7 @@ func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
 			})
 
 			// Let the list expire without accessing it before Merge V1 runs.
-			time.Sleep(2500 * time.Millisecond)
+			mc.AdvanceTime(1100 * time.Millisecond)
 
 			require.NoError(t, db.Merge())
 
@@ -1371,6 +1399,7 @@ func TestMergeV1ExpiredListNotResurrected(t *testing.T) {
 
 			db, err = Open(opts)
 			require.NoError(t, err)
+			db.ttlService.SetClock(mc)
 
 			require.NoError(t, db.View(func(tx *Tx) error {
 				_, err := tx.LSize(bucket, key)

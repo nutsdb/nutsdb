@@ -79,6 +79,9 @@ type ListIndex struct {
 
 func (idx *ListIndex) GetWithDefault(id core.BucketId) *data.List {
 	return idx.computeIfAbsent(id, func() *data.List {
+		if idx.index.db != nil && idx.index.db.ttlService != nil {
+			return data.NewList(idx.index.db.opt.ListImpl.toInternal(), idx.index.db.ttlService.GetChecker())
+		}
 		return data.NewList(idx.index.db.opt.ListImpl.toInternal())
 	})
 }
