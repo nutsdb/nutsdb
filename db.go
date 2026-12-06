@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -741,16 +742,38 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 		return nil
 	}
 
-	for _, dataID := range dataFileIds {
+	var skipHint map[int64]bool
+	for i := 0; i < len(dataFileIds); i++ {
 		off = 0
-		fID = dataID
+		fID = dataFileIds[i]
 
 		// Try to load hint file first if enabled
-		if db.opt.EnableHintFile {
-			hintLoaded, _ := db.loadHintFile(fID)
+		if db.opt.EnableHintFile && !skipHint[fID] {
+			hintLoaded, hintErr := db.loadHintFile(fID)
+			if hintErr != nil {
+				utils.GetLogger().Printf("Warning: failed to load hint file of file %d, falling back to scanning its data file: %v", fID, hintErr)
+			}
 
 			if hintLoaded {
 				// Hint file loaded successfully, skip scanning data file
+				continue
+			}
+
+			if errors.Is(hintErr, errHintApplyFailed) {
+				if skipHint == nil {
+					skipHint = make(map[int64]bool)
+				}
+				skipHint[fID] = true
+				db.Index = db.newIndex()
+				db.KeyCount = 0
+				if db.ttlService != nil {
+					db.ttlService = ttl.NewService(ttl.NewRealClock(), db.opt.TTLConfig, db.handleExpiredKeys)
+				}
+				if db.hintKeyAndRAMIdxModeLru != nil {
+					db.hintKeyAndRAMIdxModeLru.Clear()
+				}
+				dataInTx.Reset()
+				i = -1
 				continue
 			}
 		}
@@ -773,18 +796,146 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 	return
 }
 
-// loadHintFile loads a single hint file and rebuilds indexes
+// errHintApplyFailed indicates loadHintFile failed in Phase 2 after applying
+// at least one entry, so parseDataFiles must reset indexes and replay cleanly.
+var errHintApplyFailed = errors.New("hint apply failed")
+
+// hintStagedEntry is a fully validated and prefetched hint entry, ready to be
+// applied to the indexes.
+type hintStagedEntry struct {
+	record *core.Record
+	entry  *core.Entry
+}
+
+// hintEntryNeedsValue reports whether building the index of this hint entry
+// needs its value even in HintKeyAndRAMIdxMode. Set and SortedSet index their
+// members by the value, and the list entries below carry parameters that are
+// only stored in the value.
+func hintEntryNeedsValue(hintEntry *HintEntry) bool {
+	switch hintEntry.Ds {
+	case DataStructureSet, DataStructureSortedSet:
+		return true
+	case DataStructureList:
+		switch hintEntry.Flag {
+		case DataExpireListFlag, DataLRemFlag, DataLTrimFlag, DataLRemByIndex:
+			return true
+		}
+	}
+	return false
+}
+
+// validateHintEntry checks the structural invariants that buildIdxes assumes
+// on the fields stored in the hint file, so that a corrupted entry can neither
+// panic nor be silently dropped while the indexes are rebuilt.
+func validateHintEntry(fid int64, segmentSize int64, hintEntry *HintEntry) error {
+	if hintEntry.FileID != fid {
+		return ErrHintFileCorrupted
+	}
+
+	if hintEntry.DataPos > uint64(math.MaxInt) {
+		return ErrHintFileCorrupted
+	}
+	if segmentSize > 0 {
+		if hintEntry.DataPos >= uint64(segmentSize) ||
+			uint64(hintEntry.KeySize)+uint64(hintEntry.ValueSize) > uint64(segmentSize)-hintEntry.DataPos {
+			return ErrHintFileCorrupted
+		}
+	}
+
+	switch hintEntry.Ds {
+	case DataStructureBTree, DataStructureSet:
+		switch hintEntry.Flag {
+		case DataSetFlag, DataDeleteFlag:
+		default:
+			return ErrHintFileCorrupted
+		}
+	case DataStructureSortedSet:
+		switch hintEntry.Flag {
+		case DataZAddFlag:
+			// ZAdd keys are "<user key>|<score>".
+			parts := strings.Split(string(hintEntry.Key), SeparatorForZSetKey)
+			if len(parts) != 2 {
+				return ErrHintFileCorrupted
+			}
+			if _, err := strconv2.StrToFloat64(parts[1]); err != nil {
+				return ErrHintFileCorrupted
+			}
+		case DataZRemFlag, DataZRemRangeByRankFlag, DataZPopMaxFlag, DataZPopMinFlag:
+		default:
+			return ErrHintFileCorrupted
+		}
+	case DataStructureList:
+		switch hintEntry.Flag {
+		case DataLPushFlag, DataRPushFlag:
+			// Push keys are prefixed with an 8-byte sequence number.
+			if len(hintEntry.Key) < 8 {
+				return ErrHintFileCorrupted
+			}
+		case DataLTrimFlag:
+			// LTrim keys are "<user key>|<start>".
+			if !bytes.Contains(hintEntry.Key, []byte(SeparatorForListKey)) {
+				return ErrHintFileCorrupted
+			}
+		case DataLPopFlag, DataRPopFlag, DataLRemFlag, DataLRemByIndex, DataExpireListFlag, DataDeleteFlag:
+		default:
+			return ErrHintFileCorrupted
+		}
+	default:
+		return ErrHintFileCorrupted
+	}
+
+	return nil
+}
+
+// validateHintEntryValue checks the invariants buildIdxes assumes on the value
+// of a hint entry.
+func validateHintEntryValue(hintEntry *HintEntry, value []byte) error {
+	switch {
+	case hintEntry.Ds == DataStructureList && hintEntry.Flag == DataExpireListFlag:
+		t, err := strconv2.StrToInt64(string(value))
+		if err != nil || t < 0 || t > math.MaxUint32 {
+			return ErrHintFileCorrupted
+		}
+	case hintEntry.Ds == DataStructureList && hintEntry.Flag == DataLRemByIndex:
+		if _, err := utils.UnmarshalInts(value); err != nil {
+			return ErrHintFileCorrupted
+		}
+	case hintEntry.Ds == DataStructureList && hintEntry.Flag == DataLRemFlag:
+		// LRem values are "<count>|<value>".
+		if !bytes.Contains(value, []byte(SeparatorForListKey)) {
+			return ErrHintFileCorrupted
+		}
+	case hintEntry.Ds == DataStructureSortedSet && hintEntry.Flag == DataZRemRangeByRankFlag:
+		// ZRemRangeByRank values are "<start>|<end>".
+		if !bytes.Contains(value, []byte(SeparatorForZSetKey)) {
+			return ErrHintFileCorrupted
+		}
+	}
+
+	return nil
+}
+
+// loadHintFile loads a single hint file and rebuilds indexes.
+//
+// It works in two phases: every entry of the hint file is read, validated and
+// prefetched without touching the indexes, and only once the whole file has
+// been consumed are the staged entries applied. A truncated or corrupted hint
+// file therefore leaves no partial state behind, and the caller can fall back
+// to scanning the data file.
 func (db *DB) loadHintFile(fid int64) (bool, error) {
 	hintPath := getHintPath(fid, db.opt.Dir)
 
 	// Check if hint file exists
-	if _, err := os.Stat(hintPath); os.IsNotExist(err) {
-		return false, nil // Hint file doesn't exist, need to scan data file
+	if _, err := os.Stat(hintPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil // Hint file doesn't exist, need to scan data file
+		}
+		return false, err
 	}
 
 	reader := &HintFileReader{}
 	if err := reader.Open(hintPath); err != nil {
-		return false, nil
+		return false, err
 	}
 	defer func() {
 		if err := reader.Close(); err != nil {
@@ -793,24 +944,32 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 		}
 	}()
 
-	// Read all hint entries and build indexes
+	// Phase 1: read, validate and prefetch every entry without mutating the indexes.
+	var staged []hintStagedEntry
+
 	for {
 		hintEntry, err := reader.Read()
 		if err != nil {
 			if err == io.EOF {
 				break // End of file
 			}
-			return false, nil
+			return false, err
 		}
 
 		if hintEntry == nil {
 			continue
 		}
 
+		if err := validateHintEntry(fid, db.opt.SegmentSize, hintEntry); err != nil {
+			return false, err
+		}
+
 		// Check if bucket exists
-		bucketId := hintEntry.BucketId
-		if _, err := db.bucketMgr.GetBucketById(bucketId); errors.Is(err, ErrBucketNotExist) {
-			continue // Skip if bucket doesn't exist
+		if _, err := db.bucketMgr.GetBucketById(hintEntry.BucketId); err != nil {
+			if errors.Is(err, ErrBucketNotExist) {
+				continue // Skip if bucket doesn't exist
+			}
+			return false, err
 		}
 
 		// Create a record from hint entry
@@ -846,33 +1005,46 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 			value, err := db.getValueByRecord(record)
 			if err != nil {
 				// If we can't load the value, we can't use this entry in HintKeyValAndRAMIdxMode
-				// Skip this entry and continue
-				continue
+				return false, err
+			}
+			if err := validateHintEntryValue(hintEntry, value); err != nil {
+				return false, err
 			}
 			entry.WithValue(value)
 			record.WithValue(value)
 		} else if db.opt.EntryIdxMode == HintKeyAndRAMIdxMode {
 			// In HintKeyAndRAMIdxMode the value is still needed for Set and
-			// SortedSet (the member hash is the index key) and for list TTL
-			// records (the TTL is stored in the value, not in the metadata).
-			if hintEntry.Ds == DataStructureSet || hintEntry.Ds == DataStructureSortedSet ||
-				(hintEntry.Ds == DataStructureList && hintEntry.Flag == DataExpireListFlag) {
+			// SortedSet (the member hash is the index key), for list TTL
+			// records (the TTL is stored in the value, not in the metadata) and
+			// for the list operations whose parameters live in the value.
+			if hintEntryNeedsValue(hintEntry) {
 				value, err := db.getValueByRecord(record)
 				if err != nil {
-					continue
+					return false, err
+				}
+				if err := validateHintEntryValue(hintEntry, value); err != nil {
+					return false, err
 				}
 				entry.WithValue(value)
 				// Don't set record.WithValue for HintKeyAndRAMIdxMode, as we only need it for index building
 			}
 		}
 
-		// Build indexes
-		if err := db.buildIdxes(record, entry); err != nil {
-			continue
-		}
-
-		db.KeyCount++
+		staged = append(staged, hintStagedEntry{record: record, entry: entry})
 	}
+
+	// Phase 2: the whole hint file was read, validated and prefetched, so the
+	// staged entries can be applied to the indexes.
+	for i, item := range staged {
+		if err := db.buildIdxes(item.record, item.entry); err != nil {
+			if i > 0 {
+				return false, fmt.Errorf("%w: %w", errHintApplyFailed, err)
+			}
+			return false, err
+		}
+	}
+
+	db.KeyCount += len(staged)
 
 	return true, nil
 }
