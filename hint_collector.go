@@ -72,10 +72,31 @@ func (hc *HintCollector) Close() error {
 	if hc.closed {
 		return nil
 	}
-	if err := hc.flush(true); err != nil {
-		return err
+	hc.closed = true
+	if hc.writer == nil {
+		return nil
+	}
+	flushErr := hc.flush(true)
+	closeErr := hc.writer.Close()
+	if flushErr != nil && closeErr != nil {
+		return errors.Join(flushErr, closeErr)
+	}
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
+}
+
+// Abort closes the underlying hint writer without flushing buffered entries or syncing.
+func (hc *HintCollector) Abort() error {
+	if hc.closed {
+		return nil
 	}
 	hc.closed = true
+	hc.buf = hc.buf[:0]
+	if hc.writer == nil {
+		return nil
+	}
 	return hc.writer.Close()
 }
 

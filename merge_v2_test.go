@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -378,6 +379,7 @@ func TestMergeV2BasicFlow(t *testing.T) {
 
 type mockRWManager struct {
 	size         int64
+	shortWrite   int
 	writeErr     error
 	readErr      error
 	syncErr      error
@@ -398,10 +400,14 @@ func (m *mockRWManager) WriteAt(b []byte, off int64) (int, error) {
 	if m.writeErr != nil {
 		return 0, m.writeErr
 	}
-	copied := make([]byte, len(b))
-	copy(copied, b)
+	n := len(b)
+	if m.shortWrite > 0 && m.shortWrite < n {
+		n = m.shortWrite
+	}
+	copied := make([]byte, n)
+	copy(copied, b[:n])
 	m.writes = append(m.writes, mockWriteCall{off: off, data: copied})
-	return len(b), nil
+	return n, nil
 }
 
 func (m *mockRWManager) ReadAt(b []byte, off int64) (int, error) {
@@ -434,14 +440,26 @@ func (m *mockRWManager) Close() error {
 }
 
 type failingHintWriter struct {
-	writeErr error
-	syncErr  error
-	closeErr error
+	writeErr   error
+	syncErr    error
+	closeErr   error
+	writeCalls int
+	syncCalls  int
+	closeCalls int
 }
 
-func (f *failingHintWriter) Write(*HintEntry) error { return f.writeErr }
-func (f *failingHintWriter) Sync() error            { return f.syncErr }
-func (f *failingHintWriter) Close() error           { return f.closeErr }
+func (f *failingHintWriter) Write(*HintEntry) error {
+	f.writeCalls++
+	return f.writeErr
+}
+func (f *failingHintWriter) Sync() error {
+	f.syncCalls++
+	return f.syncErr
+}
+func (f *failingHintWriter) Close() error {
+	f.closeCalls++
+	return f.closeErr
+}
 
 type recordingHintWriter struct {
 	writes []*HintEntry
@@ -2149,7 +2167,8 @@ func TestMergeV2AbortAggregatesCleanupErrors(t *testing.T) {
 	}
 
 	mock := &mockRWManager{syncErr: errors.New("sync fail"), closeErr: errors.New("close fail")}
-	collector := NewHintCollector(1, &failingHintWriter{syncErr: errors.New("hint sync fail"), closeErr: errors.New("hint close fail")}, 1)
+	hintWriter := &failingHintWriter{syncErr: errors.New("hint sync fail"), closeErr: errors.New("hint close fail")}
+	collector := NewHintCollector(1, hintWriter, 1)
 
 	job := &mergeV2Job{
 		db: &DB{opt: Options{Dir: dir}},
@@ -2172,8 +2191,14 @@ func TestMergeV2AbortAggregatesCleanupErrors(t *testing.T) {
 	if !errors.Is(err, original) {
 		t.Fatalf("original error should be wrapped, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "failed to finalize output") || !strings.Contains(err.Error(), "failed to remove data file") {
+	if !strings.Contains(err.Error(), "failed to close output") || !strings.Contains(err.Error(), "failed to remove data file") {
 		t.Fatalf("aggregated error missing details: %v", err)
+	}
+	if mock.syncCalls != 0 || mock.closeCalls != 1 {
+		t.Fatalf("abort should close without syncing data file: sync=%d close=%d", mock.syncCalls, mock.closeCalls)
+	}
+	if hintWriter.syncCalls != 0 || hintWriter.closeCalls != 1 {
+		t.Fatalf("abort should close without syncing hint writer: sync=%d close=%d", hintWriter.syncCalls, hintWriter.closeCalls)
 	}
 }
 
@@ -5298,5 +5323,689 @@ func TestListLegacySecondTimestampReplayAndMerge(t *testing.T) {
 				txLSize(t, db, bucket, liveKey, 0, ErrListNotFound)
 			})
 		}
+	}
+}
+
+func TestMergeV2EnsureOutputRejectsExceedingSegmentSize(t *testing.T) {
+	t.Run("unit check rejects size above SegmentSize without creating output", func(t *testing.T) {
+		job := &mergeV2Job{db: &DB{opt: Options{SegmentSize: 128}}}
+		out, err := job.ensureOutput(129)
+		if !errors.Is(err, ErrDataSizeExceed) {
+			t.Fatalf("ensureOutput(129) err = %v, want ErrDataSizeExceed", err)
+		}
+		if out != nil {
+			t.Fatalf("expected nil output, got %+v", out)
+		}
+		if len(job.outputs) != 0 {
+			t.Fatalf("expected 0 outputs created, got %d", len(job.outputs))
+		}
+	})
+
+	t.Run("reopen with smaller SegmentSize aborts merge cleanly", func(t *testing.T) {
+		const bucket = "bucket"
+		dir := t.TempDir()
+
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 4 * 1024
+		opts.EnableMergeV2 = true
+		opts.EntryIdxMode = HintKeyValAndRAMIdxMode
+		opts.RWMode = FileIO
+		opts.SyncEnable = false
+
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open init db: %v", err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			return tx.NewBucket(DataStructureBTree, bucket)
+		}); err != nil {
+			_ = db.Close()
+			t.Fatalf("create bucket: %v", err)
+		}
+
+		bigKey := []byte("big-key")
+		bigVal := bytes.Repeat([]byte("B"), 1024)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Put(bucket, bigKey, bigVal, Persistent)
+		}); err != nil {
+			_ = db.Close()
+			t.Fatalf("put big key: %v", err)
+		}
+
+		seedMergeV2Fillers(t, db, 12, func(tx *Tx, k, v []byte) error {
+			return tx.Put(bucket, k, v, Persistent)
+		})
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("close init db: %v", err)
+		}
+
+		opts.SegmentSize = 512
+		db, err = Open(opts)
+		if err != nil {
+			t.Fatalf("reopen with smaller SegmentSize: %v", err)
+		}
+		defer func() {
+			if db != nil {
+				_ = db.Close()
+			}
+		}()
+
+		err = db.Merge()
+		if !errors.Is(err, ErrDataSizeExceed) {
+			t.Fatalf("db.Merge() err = %v, want ErrDataSizeExceed", err)
+		}
+
+		_, mergeIDs, err := enumerateDataFileIDs(dir)
+		if err != nil {
+			t.Fatalf("enumerateDataFileIDs: %v", err)
+		}
+		if len(mergeIDs) != 0 {
+			t.Fatalf("expected aborted merge outputs to be cleaned up, found %v", mergeIDs)
+		}
+		if _, err := os.Stat(filepath.Join(dir, mergeManifestFileName)); !os.IsNotExist(err) {
+			t.Fatalf("expected manifest to be removed after abort, stat err = %v", err)
+		}
+
+		if err := db.View(func(tx *Tx) error {
+			got, err := tx.Get(bucket, bigKey)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, bigVal) {
+				return fmt.Errorf("bigKey value mismatch")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("live read after aborted merge: %v", err)
+		}
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		db = nil
+
+		opts.SegmentSize = 4 * 1024
+		db, err = Open(opts)
+		if err != nil {
+			t.Fatalf("reopen with original SegmentSize: %v", err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			got, err := tx.Get(bucket, bigKey)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, bigVal) {
+				return fmt.Errorf("bigKey value mismatch after reopen")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify bigKey after reopen: %v", err)
+		}
+	})
+}
+
+func TestMergeV2WriteEntryShortWriteAborts(t *testing.T) {
+	opts := DefaultOptions
+	opts.EnableHintFile = false
+	opts.SegmentSize = 1 << 16
+
+	mock := &mockRWManager{shortWrite: 4}
+	out := &mergeOutput{
+		fileID:   GetMergeFileID(0),
+		dataFile: &DataFile{rwManager: mock},
+	}
+	job := &mergeV2Job{
+		db:          &DB{opt: opts},
+		outputs:     []*mergeOutput{out},
+		valueHasher: fnv.New32a(),
+	}
+
+	entry := createTestEntry(1, []byte("k"), []byte("value-payload"), DataSetFlag, Committed, Persistent, 1000, 1, DataStructureBTree)
+	err := job.writeEntry(entry, 0, 0)
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("writeEntry short write err = %v, want io.ErrShortWrite", err)
+	}
+	if out.writeOff != 0 {
+		t.Fatalf("out.writeOff = %d, want 0 after short write", out.writeOff)
+	}
+	if len(job.lookup) != 0 {
+		t.Fatalf("len(job.lookup) = %d, want 0 after short write", len(job.lookup))
+	}
+}
+
+func TestMergeV2AbortClosesWithoutSyncAndHandlesPartialFinalize(t *testing.T) {
+	t.Run("mock skips finalized outputs and closes unfinalized without sync", func(t *testing.T) {
+		dir := t.TempDir()
+		out0Data := filepath.Join(dir, "merge_0.dat")
+		out0Hint := filepath.Join(dir, "merge_0.hint")
+		out1Data := filepath.Join(dir, "merge_1.dat")
+		out1Hint := filepath.Join(dir, "merge_1.hint")
+		manifestPath := filepath.Join(dir, mergeManifestFileName)
+
+		for _, p := range []string{out0Data, out0Hint, out1Data, out1Hint, manifestPath} {
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatalf("write temp %s: %v", p, err)
+			}
+		}
+
+		mock0 := &mockRWManager{}
+		hw0 := &failingHintWriter{}
+		out0 := &mergeOutput{
+			seq:       0,
+			dataPath:  out0Data,
+			hintPath:  out0Hint,
+			dataFile:  &DataFile{rwManager: mock0},
+			collector: NewHintCollector(GetMergeFileID(0), hw0, 10),
+		}
+		if err := out0.finalize(); err != nil {
+			t.Fatalf("out0.finalize: %v", err)
+		}
+
+		mock1 := &mockRWManager{}
+		hw1 := &failingHintWriter{
+			writeErr: errors.New("unexpected write on abort"),
+			syncErr:  errors.New("unexpected sync on abort"),
+		}
+		collector1 := NewHintCollector(GetMergeFileID(1), hw1, 10)
+		if err := collector1.Add(&HintEntry{Key: []byte("buffered")}); err != nil {
+			t.Fatalf("collector1.Add: %v", err)
+		}
+		out1 := &mergeOutput{
+			seq:       1,
+			dataPath:  out1Data,
+			hintPath:  out1Hint,
+			dataFile:  &DataFile{rwManager: mock1},
+			collector: collector1,
+		}
+
+		job := &mergeV2Job{
+			db:      &DB{opt: Options{Dir: dir}},
+			outputs: []*mergeOutput{out0, out1},
+		}
+
+		sentinel := errors.New("abort reason")
+		err := job.abort(sentinel)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("abort err = %v, want %v", err, sentinel)
+		}
+		if mock0.syncCalls != 1 || mock0.closeCalls != 1 || hw0.closeCalls != 1 {
+			t.Fatalf("already-finalized out0 should not be double-closed/synced: mock(%d,%d) hw(%d)",
+				mock0.syncCalls, mock0.closeCalls, hw0.closeCalls)
+		}
+		if mock1.syncCalls != 0 || mock1.closeCalls != 1 {
+			t.Fatalf("unfinalized out1 dataFile sync=%d close=%d, want 0, 1", mock1.syncCalls, mock1.closeCalls)
+		}
+		if hw1.writeCalls != 0 || hw1.syncCalls != 0 || hw1.closeCalls != 1 {
+			t.Fatalf("unfinalized out1 hintWriter write=%d sync=%d close=%d, want 0, 0, 1",
+				hw1.writeCalls, hw1.syncCalls, hw1.closeCalls)
+		}
+
+		for _, p := range []string{out0Data, out0Hint, out1Data, out1Hint, manifestPath} {
+			if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+				t.Fatalf("expected %s removed, stat err = %v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("real DataFile and HintFileWriter cleanup on abort", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 4 * 1024
+		opts.EnableHintFile = true
+		opts.RWMode = FileIO
+
+		fm := NewFileManager(opts.RWMode, 4, 0.5, opts.SegmentSize)
+		defer func() { _ = fm.Close() }()
+
+		job := &mergeV2Job{
+			db: &DB{opt: opts, fm: fm},
+		}
+		out, err := job.newOutput()
+		if err != nil {
+			t.Fatalf("newOutput: %v", err)
+		}
+		if err := job.writeEntry(
+			createTestEntry(1, []byte("k"), []byte("v"), DataSetFlag, Committed, Persistent, 1000, 1, DataStructureBTree),
+			0, 0,
+		); err != nil {
+			t.Fatalf("writeEntry: %v", err)
+		}
+		if _, err := writeMergeManifest(dir, &mergeManifest{Status: manifestStatusWriting}); err != nil {
+			t.Fatalf("writeMergeManifest: %v", err)
+		}
+
+		for _, p := range []string{out.dataPath, out.hintPath} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected %s before abort: %v", p, err)
+			}
+		}
+
+		sentinel := errors.New("abort real files")
+		if err := job.abort(sentinel); err != sentinel {
+			t.Fatalf("abort returned %v, want exact %v", err, sentinel)
+		}
+
+		for _, p := range []string{out.dataPath, out.hintPath, filepath.Join(dir, mergeManifestFileName)} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed, stat err = %v", p, err)
+			}
+		}
+	})
+}
+
+func TestMergeV2CleanupOldFilesSerializesWithBackup(t *testing.T) {
+	t.Run("deterministic serialization against View lock", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 4 * 1024
+		opts.SyncEnable = false
+
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		oldData := filepath.Join(dir, "99.dat")
+		oldHint := filepath.Join(dir, "99.hint")
+		for _, p := range []string{oldData, oldHint} {
+			if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+				t.Fatalf("write old file: %v", err)
+			}
+		}
+
+		job := &mergeV2Job{
+			db:       db,
+			oldData:  []string{oldData},
+			oldHints: []string{oldHint},
+		}
+
+		inView := make(chan struct{})
+		releaseView := make(chan struct{})
+		viewDone := make(chan error, 1)
+
+		go func() {
+			viewDone <- db.View(func(tx *Tx) error {
+				close(inView)
+				<-releaseView
+				return nil
+			})
+		}()
+
+		<-inView
+		cleanupDone := make(chan error, 1)
+		go func() {
+			cleanupDone <- job.cleanupOldFiles()
+		}()
+
+		// Give cleanupOldFiles a moment to block on db.mu.Lock() while View holds RLock.
+		time.Sleep(30 * time.Millisecond)
+		if _, err := os.Stat(oldData); err != nil {
+			close(releaseView)
+			t.Fatalf("oldData removed while View held RLock: %v", err)
+		}
+		if _, err := os.Stat(oldHint); err != nil {
+			close(releaseView)
+			t.Fatalf("oldHint removed while View held RLock: %v", err)
+		}
+
+		close(releaseView)
+		if err := <-viewDone; err != nil {
+			t.Fatalf("view error: %v", err)
+		}
+		if err := <-cleanupDone; err != nil {
+			t.Fatalf("cleanupOldFiles error: %v", err)
+		}
+
+		for _, p := range []string{oldData, oldHint} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed after View released lock, err = %v", p, err)
+			}
+		}
+	})
+
+	t.Run("concurrent Merge with Backup and BackupTarGZ", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Backup tests are skipped on Windows")
+		}
+
+		const bucket = "bucket"
+		dir := t.TempDir()
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 4 * 1024
+		opts.EnableMergeV2 = true
+		opts.EnableHintFile = false
+		opts.SyncEnable = false
+
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		if err := db.Update(func(tx *Tx) error {
+			return tx.NewBucket(DataStructureBTree, bucket)
+		}); err != nil {
+			t.Fatalf("create bucket: %v", err)
+		}
+
+		expected := make(map[string][]byte)
+		for round := 0; round < 3; round++ {
+			seedMergeV2Fillers(t, db, 12, func(tx *Tx, k, v []byte) error {
+				expected[string(k)] = append([]byte(nil), v...)
+				return tx.Put(bucket, k, v, Persistent)
+			})
+		}
+
+		var backupDirLatest string
+		for iter := 0; iter < 3; iter++ {
+			if iter > 0 {
+				seedMergeV2Fillers(t, db, 12, func(tx *Tx, k, v []byte) error {
+					expected[string(k)] = append([]byte(nil), v...)
+					return tx.Put(bucket, k, v, Persistent)
+				})
+			}
+
+			backupDir := filepath.Join(t.TempDir(), fmt.Sprintf("backup-%d", iter))
+			backupDirLatest = backupDir
+
+			stopBackup := make(chan struct{})
+			backupErrCh := make(chan error, 1)
+			go func(bDir string) {
+				var tarBuf bytes.Buffer
+				for {
+					select {
+					case <-stopBackup:
+						backupErrCh <- nil
+						return
+					default:
+					}
+					_ = os.RemoveAll(bDir)
+					if err := db.Backup(bDir); err != nil {
+						backupErrCh <- fmt.Errorf("Backup: %w", err)
+						return
+					}
+					tarBuf.Reset()
+					if err := db.BackupTarGZ(&tarBuf); err != nil {
+						backupErrCh <- fmt.Errorf("BackupTarGZ: %w", err)
+						return
+					}
+				}
+			}(backupDir)
+
+			mergeErr := db.Merge()
+			close(stopBackup)
+			if backupErr := <-backupErrCh; backupErr != nil {
+				t.Fatalf("iter %d concurrent backup failed: %v", iter, backupErr)
+			}
+			if mergeErr != nil {
+				t.Fatalf("iter %d merge failed: %v", iter, mergeErr)
+			}
+		}
+
+		// Final clean Backup snapshot after merges must reopen and contain all expected keys.
+		finalBackup := backupDirLatest + "-final"
+		if err := db.Backup(finalBackup); err != nil {
+			t.Fatalf("final Backup: %v", err)
+		}
+		_ = os.Remove(filepath.Join(finalBackup, "nutsdb-flock"))
+
+		backupOpts := opts
+		backupOpts.Dir = finalBackup
+		bdb, err := Open(backupOpts)
+		if err != nil {
+			t.Fatalf("open backed up db: %v", err)
+		}
+		defer func() { _ = bdb.Close() }()
+
+		if err := bdb.View(func(tx *Tx) error {
+			for k, want := range expected {
+				got, err := tx.Get(bucket, []byte(k))
+				if err != nil {
+					return fmt.Errorf("backup Get(%s): %w", k, err)
+				}
+				if !bytes.Equal(got, want) {
+					return fmt.Errorf("backup value mismatch for %s", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify backup contents: %v", err)
+		}
+	})
+
+	t.Run("concurrent Backup and BackupTarGZ during hint cleanup", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Backup tests are skipped on Windows")
+		}
+
+		const bucket = "bucket"
+		dir := t.TempDir()
+		opts := DefaultOptions
+		opts.Dir = dir
+		opts.SegmentSize = 4 * 1024
+		opts.EnableMergeV2 = true
+		opts.EnableHintFile = true
+		opts.SyncEnable = false
+
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		if err := db.Update(func(tx *Tx) error {
+			return tx.NewBucket(DataStructureBTree, bucket)
+		}); err != nil {
+			t.Fatalf("create bucket: %v", err)
+		}
+
+		expected := make(map[string][]byte)
+		for round := 0; round < 3; round++ {
+			seedMergeV2Fillers(t, db, 12, func(tx *Tx, k, v []byte) error {
+				expected[string(k)] = append([]byte(nil), v...)
+				return tx.Put(bucket, k, v, Persistent)
+			})
+		}
+
+		stopBackup := make(chan struct{})
+		backupErrCh := make(chan error, 1)
+		backupStarted := make(chan struct{})
+		var backupOnce sync.Once
+		backupDir := filepath.Join(t.TempDir(), "backup-hint-cleanup")
+
+		origHook := mergeV2TestHookCommitted
+		t.Cleanup(func() {
+			mergeV2TestHookCommitted = origHook
+		})
+
+		mergeV2TestHookCommitted = func() error {
+			backupOnce.Do(func() {
+				go func() {
+					var tarBuf bytes.Buffer
+					firstPass := true
+					for {
+						_ = os.RemoveAll(backupDir)
+						if err := db.Backup(backupDir); err != nil {
+							if firstPass {
+								close(backupStarted)
+							}
+							backupErrCh <- fmt.Errorf("Backup: %w", err)
+							return
+						}
+						tarBuf.Reset()
+						if err := db.BackupTarGZ(&tarBuf); err != nil {
+							if firstPass {
+								close(backupStarted)
+							}
+							backupErrCh <- fmt.Errorf("BackupTarGZ: %w", err)
+							return
+						}
+						if firstPass {
+							firstPass = false
+							close(backupStarted)
+						}
+						select {
+						case <-stopBackup:
+							backupErrCh <- nil
+							return
+						default:
+						}
+					}
+				}()
+				<-backupStarted
+			})
+			return nil
+		}
+
+		mergeErr := db.Merge()
+		close(stopBackup)
+		if backupErr := <-backupErrCh; backupErr != nil {
+			t.Fatalf("concurrent backup during hint cleanup failed: %v", backupErr)
+		}
+		if mergeErr != nil {
+			t.Fatalf("merge with hint cleanup backup failed: %v", mergeErr)
+		}
+
+		finalBackup := backupDir + "-final"
+		if err := db.Backup(finalBackup); err != nil {
+			t.Fatalf("final Backup: %v", err)
+		}
+		_ = os.Remove(filepath.Join(finalBackup, "nutsdb-flock"))
+
+		backupOpts := opts
+		backupOpts.Dir = finalBackup
+		bdb, err := Open(backupOpts)
+		if err != nil {
+			t.Fatalf("open backed up db: %v", err)
+		}
+		defer func() { _ = bdb.Close() }()
+
+		if err := bdb.View(func(tx *Tx) error {
+			for k, want := range expected {
+				got, err := tx.Get(bucket, []byte(k))
+				if err != nil {
+					return fmt.Errorf("backup Get(%s): %w", k, err)
+				}
+				if !bytes.Equal(got, want) {
+					return fmt.Errorf("backup value mismatch for %s", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify backup contents: %v", err)
+		}
+	})
+}
+
+func TestMergeV2RewriteAbortsOnCloseCancellation(t *testing.T) {
+	const bucket = "bucket"
+	dir := t.TempDir()
+
+	opts := DefaultOptions
+	opts.Dir = dir
+	opts.SegmentSize = 4 * 1024
+	opts.EnableMergeV2 = true
+	opts.EnableHintFile = true
+	opts.SyncEnable = false
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+
+	if err := db.Update(func(tx *Tx) error {
+		return tx.NewBucket(DataStructureBTree, bucket)
+	}); err != nil {
+		_ = db.Close()
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	expected := make(map[string][]byte)
+	seedMergeV2Fillers(t, db, 12, func(tx *Tx, k, v []byte) error {
+		expected[string(k)] = append([]byte(nil), v...)
+		return tx.Put(bucket, k, v, Persistent)
+	})
+
+	origHook := mergeV2TestHookOnRewriteEntry
+	t.Cleanup(func() {
+		mergeV2TestHookOnRewriteEntry = origHook
+	})
+
+	inRewrite := make(chan struct{})
+	var once sync.Once
+	ctx := db.statusMgr.Context()
+	mergeV2TestHookOnRewriteEntry = func(*core.Entry) {
+		once.Do(func() {
+			close(inRewrite)
+			<-ctx.Done()
+		})
+	}
+
+	mergeErrCh := make(chan error, 1)
+	go func() {
+		mergeErrCh <- db.Merge()
+	}()
+
+	select {
+	case <-inRewrite:
+	case err := <-mergeErrCh:
+		t.Fatalf("merge finished before hitting rewrite hook: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for merge to reach rewrite hook")
+	}
+
+	closeStart := time.Now()
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close() failed: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 5*time.Second {
+		t.Fatalf("db.Close() took too long (%v)", elapsed)
+	}
+
+	select {
+	case mergeErr := <-mergeErrCh:
+		if !errors.Is(mergeErr, ErrDBClosed) {
+			t.Fatalf("db.Merge() err = %v, want ErrDBClosed", mergeErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("db.Merge() did not return after db.Close()")
+	}
+
+	_, mergeIDs, err := enumerateDataFileIDs(dir)
+	if err != nil {
+		t.Fatalf("enumerateDataFileIDs: %v", err)
+	}
+	if len(mergeIDs) != 0 {
+		t.Fatalf("expected aborted merge outputs to be cleaned up, found %v", mergeIDs)
+	}
+	if _, err := os.Stat(filepath.Join(dir, mergeManifestFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected manifest removed after aborted merge, stat err = %v", err)
+	}
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if err := reopened.View(func(tx *Tx) error {
+		for k, want := range expected {
+			got, err := tx.Get(bucket, []byte(k))
+			if err != nil {
+				return fmt.Errorf("Get(%s): %w", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("value mismatch for %s", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify reopened db after canceled merge: %v", err)
 	}
 }

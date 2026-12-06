@@ -448,9 +448,8 @@ type mergeWorker struct {
 	db            *DB
 	statusManager *StatusManager
 
-	mergeStartCh chan struct{}
-	mergeEndCh   chan error
-	isMerging    atomic.Bool
+	mergeReqCh chan chan error
+	isMerging  atomic.Bool
 
 	ticker *time.Ticker
 
@@ -473,8 +472,7 @@ func newMergeWorker(db *DB, sm *StatusManager, config MergeConfig) *mergeWorker 
 	return &mergeWorker{
 		db:            db,
 		statusManager: sm,
-		mergeStartCh:  make(chan struct{}),
-		mergeEndCh:    make(chan error, 1),
+		mergeReqCh:    make(chan chan error),
 		config:        config,
 	}
 }
@@ -517,10 +515,22 @@ func (mw *mergeWorker) TriggerMerge() error {
 		return ErrIsMerging
 	}
 
+	ctx := mw.lifecycle.Context()
+	if ctx == nil {
+		return ErrDBClosed
+	}
+
+	replyCh := make(chan error, 1)
 	select {
-	case mw.mergeStartCh <- struct{}{}:
-		return <-mw.mergeEndCh
-	case <-mw.lifecycle.Context().Done():
+	case mw.mergeReqCh <- replyCh:
+	case <-ctx.Done():
+		return ErrDBClosed
+	}
+
+	select {
+	case err := <-replyCh:
+		return err
+	case <-ctx.Done():
 		return ErrDBClosed
 	}
 }
@@ -535,21 +545,18 @@ func (mw *mergeWorker) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 
-		case <-mw.mergeStartCh:
+		case replyCh := <-mw.mergeReqCh:
 			select {
 			case <-ctx.Done():
+				replyCh <- ErrDBClosed
 				return
 			default:
 			}
 
 			err := mw.performMerge()
+			replyCh <- err
 
-			select {
-			case mw.mergeEndCh <- err:
-			default:
-			}
-
-			if mw.config.EnableAutoMerge && mw.config.MergeInterval > 0 {
+			if mw.config.EnableAutoMerge && mw.config.MergeInterval > 0 && ctx.Err() == nil {
 				mw.ticker.Reset(mw.config.MergeInterval)
 			}
 
@@ -567,6 +574,9 @@ func (mw *mergeWorker) run(ctx context.Context) {
 
 func (mw *mergeWorker) performMerge() error {
 	if mw.statusManager.isClosingOrClosed() {
+		return ErrDBClosed
+	}
+	if ctx := mw.lifecycle.Context(); ctx != nil && ctx.Err() != nil {
 		return ErrDBClosed
 	}
 

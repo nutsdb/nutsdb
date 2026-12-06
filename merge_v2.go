@@ -129,6 +129,7 @@ type mergeOutput struct {
 	hintPath  string         // Path to the hint file
 	writeOff  int64          // Current write offset in the data file
 	finalized bool           // Whether this output has been finalized
+	closed    bool           // Whether this output has been closed
 }
 
 // mergeV2TestHookCommitted, when set by a test, runs right after the merge is
@@ -139,6 +140,38 @@ var mergeV2TestHookCommitted func() error
 // manifest has been written in the writing state. A non-nil error aborts the
 // merge there.
 var mergeV2TestHookEnteredWriting func() error
+
+// mergeV2TestHookOnRewriteEntry, when set by a test, runs for each entry
+// right before it is checked for cancellation and written during rewrite.
+var mergeV2TestHookOnRewriteEntry func(*core.Entry)
+
+func (job *mergeV2Job) checkCancelled() error {
+	if job == nil || job.db == nil {
+		return nil
+	}
+	if job.db.statusMgr != nil {
+		if job.db.statusMgr.isClosingOrClosed() {
+			return ErrDBClosed
+		}
+		if ctx := job.db.statusMgr.Context(); ctx != nil {
+			select {
+			case <-ctx.Done():
+				return ErrDBClosed
+			default:
+			}
+		}
+	}
+	if job.db.mergeWorker != nil {
+		if ctx := job.db.mergeWorker.lifecycle.Context(); ctx != nil {
+			select {
+			case <-ctx.Done():
+				return ErrDBClosed
+			default:
+			}
+		}
+	}
+	return nil
+}
 
 // mergeV2 executes the complete merge operation using the V2 algorithm.
 // This is the main entry point for the merge process, orchestrating all phases.
@@ -207,6 +240,10 @@ func (db *DB) mergeV2() error {
 // It ensures the database is ready for merge and creates a new active file for ongoing writes.
 func (job *mergeV2Job) prepare() error {
 	job.db.mu.Lock()
+	if err := job.checkCancelled(); err != nil {
+		job.db.mu.Unlock()
+		return err
+	}
 
 	// Note: Concurrent merge prevention is handled by mergeWorker.performMerge()
 	// which sets the isMerging flag before calling this method
@@ -386,7 +423,15 @@ func (job *mergeV2Job) enterWritingState() error {
 		job.valueHasher = fnv.New32a()
 	}
 
-	// Write initial manifest to enable recovery
+	// Write initial manifest under db.mu so concurrent Backup/BackupTarGZ
+	// cannot observe the temporary manifest file mid-rename.
+	if job.db != nil {
+		job.db.mu.Lock()
+		defer job.db.mu.Unlock()
+	}
+	if err := job.checkCancelled(); err != nil {
+		return err
+	}
 	if _, err := writeMergeManifest(job.db.opt.Dir, job.manifest); err != nil {
 		return err
 	}
@@ -397,6 +442,9 @@ func (job *mergeV2Job) enterWritingState() error {
 // This is the main phase where data compaction happens.
 func (job *mergeV2Job) rewrite() error {
 	for _, fid := range job.pending {
+		if err := job.checkCancelled(); err != nil {
+			return err
+		}
 		if err := job.rewriteFile(fid); err != nil {
 			return err
 		}
@@ -415,6 +463,9 @@ func (job *mergeV2Job) rewrite() error {
 // This must be called after all entries have been written.
 func (job *mergeV2Job) finalizeOutputs() error {
 	for _, out := range job.outputs {
+		if err := job.checkCancelled(); err != nil {
+			return err
+		}
 		if err := out.finalize(); err != nil {
 			return err
 		}
@@ -437,6 +488,9 @@ func (job *mergeV2Job) finalizeOutputs() error {
 // newer values will overwrite stale ones. This tradeoff saves significant memory.
 func (job *mergeV2Job) writeHints() error {
 	for _, entry := range job.lookup {
+		if err := job.checkCancelled(); err != nil {
+			return err
+		}
 		if entry == nil {
 			continue
 		}
@@ -458,6 +512,10 @@ func (job *mergeV2Job) writeHints() error {
 func (job *mergeV2Job) commit() error {
 	job.db.mu.Lock()
 	defer job.db.mu.Unlock()
+
+	if err := job.checkCancelled(); err != nil {
+		return err
+	}
 
 	// Update merge manifest with completion status
 	if len(job.outputs) == 0 {
@@ -501,9 +559,16 @@ func (job *mergeV2Job) commit() error {
 // cleanupOldFiles removes the old data and hint files that were merged, as well as the manifest file.
 // This is called after a successful merge to reclaim disk space.
 func (job *mergeV2Job) cleanupOldFiles() error {
+	if job.db != nil {
+		job.db.mu.Lock()
+		defer job.db.mu.Unlock()
+	}
+
 	// Close and remove old data files
 	for _, path := range job.oldData {
-		_ = job.db.fm.fdm.CloseByPath(path)
+		if job.db != nil && job.db.fm != nil && job.db.fm.fdm != nil {
+			_ = job.db.fm.fdm.CloseByPath(path)
+		}
 		if err := mergeRemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -535,21 +600,34 @@ func (job *mergeV2Job) abort(err error) error {
 
 	var errs []error
 
-	// Clean up all output files created during the failed merge
+	// Close unfinalized output handles without flushing or syncing before deleting
+	// them, then unlink outputs and manifest under db.mu so concurrent backups
+	// do not observe transient partial removals.
 	for _, out := range job.outputs {
 		if out != nil {
-			if finalizeErr := out.finalize(); finalizeErr != nil {
-				errs = append(errs, fmt.Errorf("failed to finalize output %d: %w", out.seq, finalizeErr))
+			if closeErr := out.close(); closeErr != nil {
+				errs = append(errs, fmt.Errorf("failed to close output %d: %w", out.seq, closeErr))
 			}
-			if out.dataPath != "" {
-				if removeErr := mergeRemoveFile(out.dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("failed to remove data file %s: %w", out.dataPath, removeErr))
-				}
+		}
+	}
+
+	if job.db != nil {
+		job.db.mu.Lock()
+		defer job.db.mu.Unlock()
+	}
+
+	for _, out := range job.outputs {
+		if out == nil {
+			continue
+		}
+		if out.dataPath != "" {
+			if removeErr := mergeRemoveFile(out.dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("failed to remove data file %s: %w", out.dataPath, removeErr))
 			}
-			if out.hintPath != "" {
-				if removeErr := mergeRemoveFile(out.hintPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("failed to remove hint file %s: %w", out.hintPath, removeErr))
-				}
+		}
+		if out.hintPath != "" {
+			if removeErr := mergeRemoveFile(out.hintPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("failed to remove hint file %s: %w", out.hintPath, removeErr))
 			}
 		}
 	}
@@ -581,6 +659,10 @@ func (job *mergeV2Job) rewriteFile(fid int64) error {
 
 	off := int64(0)
 	for off < fr.size {
+		if err := job.checkCancelled(); err != nil {
+			return err
+		}
+
 		entry, err := fr.readEntry(off)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, ErrIndexOutOfBound) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, core.ErrHeaderSizeOutOfBounds) {
@@ -640,6 +722,13 @@ func (job *mergeV2Job) rewriteFile(fid int64) error {
 		if job.onRewriteEntry != nil {
 			job.onRewriteEntry(entry)
 		}
+		if mergeV2TestHookOnRewriteEntry != nil {
+			mergeV2TestHookOnRewriteEntry(entry)
+		}
+
+		if err := job.checkCancelled(); err != nil {
+			return err
+		}
 
 		if err := job.writeEntry(entry, fid, uint64(entryOff)); err != nil {
 			return fmt.Errorf("failed to write entry: %w", err)
@@ -675,10 +764,14 @@ func (job *mergeV2Job) writeEntry(entry *core.Entry, origFileID int64, origDataP
 
 	// Write the encoded entry data to the output file
 	offset := out.writeOff
-	if _, err := out.dataFile.WriteAt(data, offset); err != nil {
+	n, err := out.dataFile.WriteAt(data, offset)
+	if err != nil {
 		return fmt.Errorf("failed to write data at offset %d: %w", offset, err)
 	}
-	out.writeOff += int64(len(data))
+	if n != len(data) {
+		return fmt.Errorf("short write at offset %d: wrote %d of %d bytes: %w", offset, n, len(data), io.ErrShortWrite)
+	}
+	out.writeOff += int64(n)
 
 	// Create hint entry for fast index lookup
 	hint := newHintEntryFromEntry(entry, out.fileID, uint64(offset))
@@ -712,6 +805,9 @@ func (job *mergeV2Job) writeEntry(entry *core.Entry, origFileID int64, origDataP
 func (job *mergeV2Job) ensureOutput(size int64) (*mergeOutput, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("invalid size: %d", size)
+	}
+	if size > job.db.opt.SegmentSize {
+		return nil, fmt.Errorf("%w: entry size %d exceeds segment size %d", ErrDataSizeExceed, size, job.db.opt.SegmentSize)
 	}
 
 	// If no outputs exist yet, create the first one
@@ -809,12 +905,42 @@ func (out *mergeOutput) finalize() error {
 		}
 	}
 
-	// Mark as finalized to prevent double-finalization
+	// Mark as closed and finalized to prevent double-finalization or re-closing
+	out.closed = true
 	out.finalized = true
 
 	// Return any errors that occurred during finalization
 	if len(errs) > 0 {
 		return fmt.Errorf("finalize errors: %v", errs)
+	}
+
+	return nil
+}
+
+// close releases output handles without flushing or syncing, used when aborting a merge.
+func (out *mergeOutput) close() error {
+	if out.closed || out.finalized {
+		return nil
+	}
+
+	var errs []error
+
+	if out.collector != nil {
+		if err := out.collector.Abort(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close hint collector: %w", err))
+		}
+	}
+
+	if out.dataFile != nil {
+		if err := out.dataFile.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close data file: %w", err))
+		}
+	}
+
+	out.closed = true
+
+	if len(errs) > 0 {
+		return fmt.Errorf("close errors: %v", errs)
 	}
 
 	return nil

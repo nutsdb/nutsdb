@@ -2,6 +2,7 @@ package nutsdb
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -92,5 +93,105 @@ func TestHintCollectorFlushAndClose(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Fatalf("hint file empty")
+	}
+}
+
+func TestHintCollectorCloseClosesWriterOnFlushFailure(t *testing.T) {
+	writeErr := errors.New("hint write failed")
+	syncErr := errors.New("hint sync failed")
+	closeErr := errors.New("hint close failed")
+
+	t.Run("write failure still closes writer", func(t *testing.T) {
+		writer := &failingHintWriter{writeErr: writeErr}
+		collector := NewHintCollector(1, writer, 10)
+		if err := collector.Add(&HintEntry{Key: []byte("k")}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+
+		err := collector.Close()
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("Close error = %v, want %v", err, writeErr)
+		}
+		if writer.closeCalls != 1 {
+			t.Fatalf("writer closeCalls = %d, want 1", writer.closeCalls)
+		}
+		if err := collector.Add(&HintEntry{Key: []byte("k2")}); !errors.Is(err, errHintCollectorClosed) {
+			t.Fatalf("collector should be closed after Close error, got %v", err)
+		}
+		if err := collector.Close(); err != nil {
+			t.Fatalf("second Close should be no-op, got %v", err)
+		}
+		if writer.closeCalls != 1 {
+			t.Fatalf("writer closeCalls after second Close = %d, want 1", writer.closeCalls)
+		}
+	})
+
+	t.Run("sync failure still closes writer", func(t *testing.T) {
+		writer := &failingHintWriter{syncErr: syncErr}
+		collector := NewHintCollector(1, writer, 10)
+		if err := collector.Add(&HintEntry{Key: []byte("k")}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+
+		err := collector.Close()
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("Close error = %v, want %v", err, syncErr)
+		}
+		if writer.closeCalls != 1 {
+			t.Fatalf("writer closeCalls = %d, want 1", writer.closeCalls)
+		}
+	})
+
+	t.Run("flush and close errors are joined", func(t *testing.T) {
+		writer := &failingHintWriter{writeErr: writeErr, closeErr: closeErr}
+		collector := NewHintCollector(1, writer, 10)
+		if err := collector.Add(&HintEntry{Key: []byte("k")}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+
+		err := collector.Close()
+		if !errors.Is(err, writeErr) || !errors.Is(err, closeErr) {
+			t.Fatalf("Close error = %v, want both writeErr and closeErr", err)
+		}
+		if writer.closeCalls != 1 {
+			t.Fatalf("writer closeCalls = %d, want 1", writer.closeCalls)
+		}
+	})
+}
+
+func TestHintCollectorAbortClosesWithoutFlushOrSync(t *testing.T) {
+	writer := &failingHintWriter{
+		writeErr: errors.New("unexpected write"),
+		syncErr:  errors.New("unexpected sync"),
+	}
+	collector := NewHintCollector(1, writer, 10)
+	if err := collector.Add(&HintEntry{Key: []byte("k1")}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	if err := collector.Abort(); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if writer.writeCalls != 0 {
+		t.Fatalf("Abort should not write buffered entries, got writeCalls=%d", writer.writeCalls)
+	}
+	if writer.syncCalls != 0 {
+		t.Fatalf("Abort should not sync writer, got syncCalls=%d", writer.syncCalls)
+	}
+	if writer.closeCalls != 1 {
+		t.Fatalf("Abort should close writer once, got closeCalls=%d", writer.closeCalls)
+	}
+	if err := collector.Add(&HintEntry{Key: []byte("k2")}); !errors.Is(err, errHintCollectorClosed) {
+		t.Fatalf("Add after Abort should fail with errHintCollectorClosed, got %v", err)
+	}
+	if err := collector.Abort(); err != nil {
+		t.Fatalf("second Abort should be no-op, got %v", err)
+	}
+	if err := collector.Close(); err != nil {
+		t.Fatalf("Close after Abort should be no-op, got %v", err)
+	}
+	if writer.closeCalls != 1 || writer.writeCalls != 0 || writer.syncCalls != 0 {
+		t.Fatalf("unexpected calls after idempotent Abort/Close: write=%d sync=%d close=%d",
+			writer.writeCalls, writer.syncCalls, writer.closeCalls)
 	}
 }
