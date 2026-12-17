@@ -55,9 +55,11 @@ func (tx *Tx) PutIfNotExists(bucket string, key, value []byte, ttl uint32) error
 		return ErrNotFoundBucket
 	}
 	bucketId := b.Id
-	_, err := tx.pendingWrites.Get(DataStructureBTree, bucket, key)
-	if err == nil {
-		// the key-value is exists.
+	status, _ = tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key))
+	switch status {
+	case EntryDeleted:
+		return tx.put(bucket, key, value, ttl, DataSetFlag, uint64(tx.db.ttlService.NowMillis()), DataStructureBTree)
+	case EntryUpdated:
 		return nil
 	}
 
@@ -497,8 +499,11 @@ func (tx *Tx) tryGet(bucket string, key []byte, solveRecord func(record *core.Re
 		record *core.Record = nil
 		found  bool
 	)
-	entry, err := tx.pendingWrites.Get(DataStructureBTree, bucket, key)
-	found = err == nil
+	status, entry := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key))
+	if status == EntryDeleted {
+		return solveRecord(nil, nil, false, bucketId)
+	}
+	found = status == EntryUpdated
 	if idx, ok := tx.db.Index.BTree.exist(bucketId); ok {
 		record, ok = idx.Find(key)
 		if ok {
@@ -653,6 +658,9 @@ func (tx *Tx) GetTTL(bucket string, key []byte) (int64, error) {
 	bucketId := b.Id
 
 	// Check pending writes first
+	if status, _ := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key)); status == EntryDeleted {
+		return 0, ErrKeyNotFound
+	}
 	if pendingTTL, err := tx.pendingWrites.GetTTL(DataStructureBTree, bucket, key); err == nil {
 		return pendingTTL, nil
 	}
