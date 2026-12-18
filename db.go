@@ -543,7 +543,7 @@ func (db *DB) getMaxWriteRecordCount() int64 {
 	return db.opt.MaxWriteRecordCount
 }
 
-func (db *DB) getHintKeyAndRAMIdxCacheSize() int {
+func (db *DB) getHintKeyAndRAMIdxCacheSize() int64 {
 	return db.opt.HintKeyAndRAMIdxCacheSize
 }
 

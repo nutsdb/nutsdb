@@ -49,7 +49,20 @@ func TestWithHintKeyAndRAMIdxCacheSize(t *testing.T) {
 		WithHintKeyAndRAMIdxCacheSize(100),
 	)
 	assert.NoError(t, err)
-	assert.Equal(t, 100, db.getHintKeyAndRAMIdxCacheSize())
+	assert.Equal(t, int64(100), db.getHintKeyAndRAMIdxCacheSize())
+	err = db.Close()
+	assert.NoError(t, err)
+}
+
+func TestWithHintKeyAndRAMIdxCacheSizeAboveTwoGB(t *testing.T) {
+	InitOpt("", true)
+	const size int64 = 12884901888
+	db, err := Open(
+		opt,
+		WithHintKeyAndRAMIdxCacheSize(size),
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, size, db.getHintKeyAndRAMIdxCacheSize())
 	err = db.Close()
 	assert.NoError(t, err)
 }

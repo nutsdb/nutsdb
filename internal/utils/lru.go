@@ -9,12 +9,12 @@ import (
 type LRUCache struct {
 	m   map[any]*list.Element
 	l   *list.List
-	cap int
+	cap int64
 	mu  *sync.RWMutex
 }
 
 // New creates a new LRUCache with the specified capacity.
-func NewLruCache(cap int) *LRUCache {
+func NewLruCache(cap int64) *LRUCache {
 	return &LRUCache{
 		m:   make(map[any]*list.Element),
 		l:   list.New(),
@@ -67,7 +67,7 @@ func (c *LRUCache) GetOrAdd(key any, value any) (actual any, loaded bool) {
 // pushFront inserts a new key at the front, evicting the oldest entry when at capacity.
 // Caller must hold c.mu, and key must not already be in the cache.
 func (c *LRUCache) pushFront(key any, value any) {
-	if c.l.Len() >= c.cap {
+	if int64(c.l.Len()) >= c.cap {
 		c.removeOldest()
 	}
 

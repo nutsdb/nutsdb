@@ -28,9 +28,9 @@ import (
 var (
 	MmapBlockSize = int64(os.Getpagesize()) * 4
 
-	mmapRWManagerInstancesLock = sync.Mutex{}
-	mmapRWManagerInstances     = make(map[string]*MMapRWManager)
-	mmapLRUCacheCapacity       = 1024
+	mmapRWManagerInstancesLock       = sync.Mutex{}
+	mmapRWManagerInstances           = make(map[string]*MMapRWManager)
+	mmapLRUCacheCapacity       int64 = 1024
 )
 
 var (

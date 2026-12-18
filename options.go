@@ -133,7 +133,7 @@ type Options struct {
 	MaxWriteRecordCount int64
 
 	// cache size for HintKeyAndRAMIdxMode
-	HintKeyAndRAMIdxCacheSize int
+	HintKeyAndRAMIdxCacheSize int64
 
 	// TTLConfig contains configuration for TTL expiration handling.
 	// If not set, DefaultTTLConfig() will be used.
@@ -220,7 +220,7 @@ func WithMaxBatchCount(count int64) Option {
 	}
 }
 
-func WithHintKeyAndRAMIdxCacheSize(size int) Option {
+func WithHintKeyAndRAMIdxCacheSize(size int64) Option {
 	return func(opt *Options) {
 		opt.HintKeyAndRAMIdxCacheSize = size
 	}

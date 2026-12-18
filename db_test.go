@@ -1625,7 +1625,7 @@ func TestDB_HintKeyAndRAMIdxMode_RestartDB(t *testing.T) {
 func TestDB_HintKeyAndRAMIdxMode_LruCache(t *testing.T) {
 	opts := DefaultOptions
 	opts.EntryIdxMode = HintKeyAndRAMIdxMode
-	lruCacheSizes := []int{0, 5000, 10000, 20000}
+	lruCacheSizes := []int64{0, 5000, 10000, 20000}
 
 	for _, lruCacheSize := range lruCacheSizes {
 		opts.HintKeyAndRAMIdxCacheSize = lruCacheSize
