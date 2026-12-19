@@ -500,17 +500,19 @@ func (tx *Tx) tryGet(bucket string, key []byte, solveRecord func(record *core.Re
 		found  bool
 	)
 	status, entry := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key))
-	if status == EntryDeleted {
+	switch status {
+	case EntryDeleted:
 		return solveRecord(nil, nil, false, bucketId)
+	case EntryUpdated:
+		return solveRecord(nil, entry, true, bucketId)
 	}
-	found = status == EntryUpdated
 	if idx, ok := tx.db.Index.BTree.exist(bucketId); ok {
 		record, ok = idx.Find(key)
 		if ok {
 			found = true
 		}
 	}
-	return solveRecord(record, entry, found, bucketId)
+	return solveRecord(record, nil, found, bucketId)
 }
 
 func (tx *Tx) update(bucket string, key []byte, getNewValue func([]byte) ([]byte, error), getNewTTL func(uint32) (uint32, error)) error {
@@ -658,11 +660,14 @@ func (tx *Tx) GetTTL(bucket string, key []byte) (int64, error) {
 	bucketId := b.Id
 
 	// Check pending writes first
-	if status, _ := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key)); status == EntryDeleted {
+	switch status, entry := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key)); status {
+	case EntryDeleted:
 		return 0, ErrKeyNotFound
-	}
-	if pendingTTL, err := tx.pendingWrites.GetTTL(DataStructureBTree, bucket, key); err == nil {
-		return pendingTTL, nil
+	case EntryUpdated:
+		if entry.Meta.TTL == Persistent {
+			return -1, nil
+		}
+		return int64(expireTime(entry.Meta.Timestamp, entry.Meta.TTL).Seconds()), nil
 	}
 
 	idx, bucketExists := tx.db.Index.BTree.exist(bucketId)
