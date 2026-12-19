@@ -108,17 +108,6 @@ func (pending *pendingEntryList) Get(ds core.Ds, bucket string, key []byte) (ent
 	}
 }
 
-func (pending *pendingEntryList) GetTTL(ds core.Ds, bucket string, key []byte) (ttl int64, err error) {
-	rec, err := pending.Get(ds, bucket, key)
-	if err != nil {
-		return 0, err
-	}
-	if rec.Meta.TTL == Persistent {
-		return -1, nil
-	}
-	return int64(expireTime(rec.Meta.Timestamp, rec.Meta.TTL).Seconds()), nil
-}
-
 func (pending *pendingEntryList) getDataByRange(
 	start, end []byte, bucketName core.BucketName,
 ) (keys, values [][]byte) {

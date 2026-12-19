@@ -3638,3 +3638,94 @@ func TestTx_TTL_LazyDeletionFromIndex(t *testing.T) {
 		})
 	})
 }
+
+func TestTx_WriteAfterDeleteInTransaction(t *testing.T) {
+	bucket := "bucket_write_after_delete"
+	key := []byte("key")
+	val := []byte("1")
+
+	for _, persisted := range []bool{true, false} {
+		// update puts key (before or inside the transaction), optionally deletes it, then runs fn.
+		update := func(t *testing.T, db *DB, del bool, fn func(tx *Tx) error) error {
+			txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+			if persisted {
+				txPut(t, db, bucket, key, val, Persistent, nil, nil)
+			}
+			return db.Update(func(tx *Tx) error {
+				if !persisted {
+					if err := tx.Put(bucket, key, val, Persistent); err != nil {
+						return err
+					}
+				}
+				if del {
+					if err := tx.Delete(bucket, key); err != nil {
+						return err
+					}
+				}
+				return fn(tx)
+			})
+		}
+		name := map[bool]string{true: "persisted", false: "pending"}[persisted]
+
+		t.Run("PutIfNotExists after Delete/"+name, func(t *testing.T) {
+			withDefaultDB(t, func(t *testing.T, db *DB) {
+				require.NoError(t, update(t, db, true, func(tx *Tx) error {
+					return tx.PutIfNotExists(bucket, key, []byte("2"), Persistent)
+				}))
+				txGet(t, db, bucket, key, []byte("2"), nil)
+			})
+		})
+
+		t.Run("updates after Delete/"+name, func(t *testing.T) {
+			withDefaultDB(t, func(t *testing.T, db *DB) {
+				var errs [4]error
+				require.NoError(t, update(t, db, true, func(tx *Tx) error {
+					errs[0] = tx.PutIfExists(bucket, key, []byte("2"), Persistent)
+					_, errs[1] = tx.GetSet(bucket, key, []byte("2"))
+					errs[2] = tx.Incr(bucket, key)
+					_, errs[3] = tx.GetTTL(bucket, key)
+					return nil
+				}))
+				for i, err := range errs {
+					require.Equal(t, ErrKeyNotFound, err, "call %d", i)
+				}
+				txGet(t, db, bucket, key, nil, ErrKeyNotFound)
+			})
+		})
+
+		t.Run("Append after Delete/"+name, func(t *testing.T) {
+			withDefaultDB(t, func(t *testing.T, db *DB) {
+				require.NoError(t, update(t, db, true, func(tx *Tx) error {
+					return tx.Append(bucket, key, []byte("2"))
+				}))
+				txGet(t, db, bucket, key, []byte("2"), nil)
+			})
+		})
+
+		t.Run("writes without Delete/"+name, func(t *testing.T) {
+			withDefaultDB(t, func(t *testing.T, db *DB) {
+				var ttl int64
+				var got []byte
+				require.NoError(t, update(t, db, false, func(tx *Tx) error {
+					if err := tx.PutIfNotExists(bucket, key, []byte("2"), Persistent); err != nil {
+						return err
+					}
+					var err error
+					if got, err = tx.Get(bucket, key); err != nil {
+						return err
+					}
+					if ttl, err = tx.GetTTL(bucket, key); err != nil {
+						return err
+					}
+					if err := tx.Incr(bucket, key); err != nil {
+						return err
+					}
+					return tx.PutIfExists(bucket, key, []byte("20"), Persistent)
+				}))
+				require.Equal(t, val, got)
+				require.Equal(t, int64(-1), ttl)
+				txGet(t, db, bucket, key, []byte("20"), nil)
+			})
+		})
+	}
+}
