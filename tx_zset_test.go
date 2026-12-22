@@ -224,6 +224,39 @@ func TestTx_ZRangeByScore(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+func TestTx_ZRangeByScoreReverseBelowAllMembers(t *testing.T) {
+	bucket := "bucket"
+	key := testutils.GetTestBytes(0)
+
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		txCreateBucket(t, db, DataStructureSortedSet, bucket, nil)
+		txZAdd(t, db, bucket, key, testutils.GetTestBytes(0), 5, nil, nil)
+		txZAdd(t, db, bucket, key, testutils.GetTestBytes(1), 6, nil, nil)
+
+		err := db.View(func(tx *Tx) error {
+			// Every member scores above the range, and the range contains 0.
+			for _, opts := range []*GetByScoreRangeOptions{nil, {ExcludeStart: true}, {ExcludeEnd: true}} {
+				members, err := tx.ZRangeByScore(bucket, key, 2, 0, opts)
+				require.NoError(t, err)
+				require.Empty(t, members)
+
+				count, err := tx.ZCount(bucket, key, 2, -1, opts)
+				require.NoError(t, err)
+				require.Equal(t, 0, count)
+			}
+
+			// The bound equal to the lowest score still returns that member.
+			members, err := tx.ZRangeByScore(bucket, key, 5, 0, nil)
+			require.NoError(t, err)
+			require.Len(t, members, 1)
+			require.Equal(t, testutils.GetTestBytes(0), members[0].Value)
+			return nil
+		})
+		require.NoError(t, err)
+	})
+}
+
 func TestTx_ZPeekMin(t *testing.T) {
 	bucket := "bucket"
 	key := testutils.GetTestBytes(0)
