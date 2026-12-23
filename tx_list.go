@@ -318,10 +318,6 @@ func (tx *Tx) LRange(bucket string, key []byte, start, end int) ([][]byte, error
 // count < 0: Remove elements equal to value moving from tail to head.
 // count = 0: Remove all elements equal to value.
 func (tx *Tx) LRem(bucket string, key []byte, count int, value []byte) error {
-	var (
-		buffer bytes.Buffer
-		size   int
-	)
 	size, err := tx.LSize(bucket, key)
 	if err != nil {
 		return err
@@ -331,12 +327,7 @@ func (tx *Tx) LRem(bucket string, key []byte, count int, value []byte) error {
 		return ErrCount
 	}
 
-	buffer.Write([]byte(strconv2.IntToStr(count)))
-	buffer.Write([]byte(SeparatorForListKey))
-	buffer.Write(value)
-	newValue := buffer.Bytes()
-
-	err = tx.push(bucket, key, DataLRemFlag, newValue)
+	err = tx.push(bucket, key, DataLRemFlag, encodeLRemValue(count, value))
 	if err != nil {
 		return err
 	}
