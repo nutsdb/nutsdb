@@ -291,6 +291,69 @@ func TestDB_ReopenWithDelete(t *testing.T) {
 	}
 }
 
+func TestDB_ReopenAfterRepeatedRemovalInOneTx(t *testing.T) {
+	bucket := "bucket"
+	key := []byte("key")
+	member := []byte("member")
+
+	tests := map[string]func(tx *Tx) error{
+		"LPop": func(tx *Tx) error {
+			_, err := tx.LPop(bucket, key)
+			return err
+		},
+		"RPop": func(tx *Tx) error {
+			_, err := tx.RPop(bucket, key)
+			return err
+		},
+		"ZPopMax": func(tx *Tx) error {
+			_, err := tx.ZPopMax(bucket, key)
+			return err
+		},
+		"ZPopMin": func(tx *Tx) error {
+			_, err := tx.ZPopMin(bucket, key)
+			return err
+		},
+		"ZRem": func(tx *Tx) error { return tx.ZRem(bucket, key, member) },
+	}
+
+	for name, remove := range tests {
+		t.Run(name, func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			db, err := Open(opts)
+			require.NoError(t, err)
+
+			txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+			txCreateBucket(t, db, DataStructureList, bucket, nil)
+			txCreateBucket(t, db, DataStructureSet, bucket, nil)
+			txCreateBucket(t, db, DataStructureSortedSet, bucket, nil)
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				if err := tx.RPush(bucket, key, member); err != nil {
+					return err
+				}
+				if err := tx.SAdd(bucket, key, member); err != nil {
+					return err
+				}
+				return tx.ZAdd(bucket, key, 1, member)
+			}))
+
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				if err := remove(tx); err != nil {
+					return err
+				}
+				return remove(tx)
+			}))
+			txPut(t, db, bucket, key, []byte("later"), Persistent, nil, nil)
+			require.NoError(t, db.Close())
+
+			db, err = Open(opts)
+			require.NoError(t, err)
+			txGet(t, db, bucket, key, []byte("later"), nil)
+			require.NoError(t, db.Close())
+		})
+	}
+}
+
 // In HintKeyAndRAMIdxMode the index holds only keys, so after a reopen a key in
 // the index must not share the buffer its entry was read into, or every value
 // read during recovery stays in memory.

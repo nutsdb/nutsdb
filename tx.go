@@ -674,7 +674,7 @@ func (tx *Tx) buildIdxes(records []*core.Record, entries []*core.Entry) error {
 			err = tx.db.buildSortedSetIdx(records[i], entry)
 		}
 
-		if err != nil {
+		if err != nil && !isNothingToRemove(meta.Flag, err) {
 			return err
 		}
 
