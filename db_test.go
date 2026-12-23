@@ -1695,6 +1695,28 @@ func TestGetValueByRecord_MissLoadsAndCaches(t *testing.T) {
 	})
 }
 
+func TestHintKeyAndRAMIdxCacheSize_CountsEntriesNotBytes(t *testing.T) {
+	opts := DefaultOptions
+	opts.EntryIdxMode = HintKeyAndRAMIdxMode
+	opts.HintKeyAndRAMIdxCacheSize = 2
+	runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+		bucket := "bucket"
+		txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+
+		// Each value is far larger than 2 bytes, yet two entries stay cached.
+		val := bytes.Repeat([]byte("v"), 1024)
+		for i := 0; i < 3; i++ {
+			txPut(t, db, bucket, testutils.GetTestBytes(i), val, Persistent, nil, nil)
+		}
+		require.Equal(t, 2, db.hintKeyAndRAMIdxModeLru.Len())
+
+		for i := 0; i < 3; i++ {
+			txGet(t, db, bucket, testutils.GetTestBytes(i), val, nil)
+		}
+		require.Equal(t, 2, db.hintKeyAndRAMIdxModeLru.Len())
+	})
+}
+
 func TestDB_ChangeMode_RestartDB(t *testing.T) {
 	changeModeRestart := func(firstMode EntryIdxMode, secondMode EntryIdxMode) {
 		opts := DefaultOptions

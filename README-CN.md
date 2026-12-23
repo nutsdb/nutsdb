@@ -259,7 +259,7 @@ MB，这个可以自己配置。但是一旦被设置，下次启动数据库也
 
 - HintKeyAndRAMIdxCacheSize int
 
-`HintKeyAndRAMIdxCacheSize` 表示 HintKeyAndRAMIdxMode 模式下的缓存大小。设置为 0 时禁用缓存。
+`HintKeyAndRAMIdxCacheSize` 表示 HintKeyAndRAMIdxMode 模式下 LRU 缓存的最大条目数，而不是字节数。设置为 0 时禁用缓存。如需按内存预算设置该值，可用目标内存除以平均条目大小（key + value + 条目额外开销）。
 
 - TTLConfig TTLConfig
 
