@@ -16,11 +16,13 @@ package nutsdb
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // todo to check is there any deadlock here?
@@ -63,6 +65,57 @@ func TestTx_Rollback(t *testing.T) {
 		}
 
 	})
+}
+
+func TestDB_PanicInTxReleasesLock(t *testing.T) {
+	for _, writable := range []bool{true, false} {
+		runNutsDBTest(t, &Options{
+			Dir:         t.TempDir(),
+			SegmentSize: 1 << 20,
+		}, func(t *testing.T, db *DB) {
+			bucket := "bucket"
+			txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+
+			err := db.managed(writable, func(tx *Tx) error {
+				if writable {
+					require.NoError(t, tx.Put(bucket, []byte("key"), []byte("value"), Persistent))
+				}
+				panic("boom")
+			})
+			require.ErrorContains(t, err, "boom")
+
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				_ = db.managed(writable, func(tx *Tx) error {
+					runtime.Goexit()
+					return nil
+				})
+			}()
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the callback did not end")
+			}
+			require.Zero(t, db.transactionMgr.GetActiveTxCount())
+
+			done := make(chan error, 1)
+			go func() {
+				done <- db.Update(func(tx *Tx) error {
+					_, err := tx.Get(bucket, []byte("key"))
+					assert.ErrorIs(t, err, ErrKeyNotFound)
+					return tx.Put(bucket, []byte("other"), []byte("value"), Persistent)
+				})
+			}()
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the database is still locked after a panic in a transaction")
+			}
+		})
+	}
 }
 
 func TestTx_Begin(t *testing.T) {
