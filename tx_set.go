@@ -15,9 +15,9 @@
 package nutsdb
 
 import (
+	"bytes"
 	"time"
 
-	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/nutsdb/nutsdb/internal/data"
 	"github.com/nutsdb/nutsdb/internal/utils"
 	"github.com/pkg/errors"
@@ -337,10 +337,43 @@ func (tx *Tx) SMoveByOneBucket(bucket string, key1, key2, item []byte) (bool, er
 	}
 	bucketId := b.Id
 	if set, ok := tx.db.Index.Set.exist(bucketId); ok {
-		return set.SMove(string(key1), string(key2), item)
+		if !set.SHasKey(string(key1)) || !set.SHasKey(string(key2)) {
+			return false, ErrSetNotExist
+		}
+		return tx.sMove(bucket, key1, bucket, key2, item)
 	}
 
 	return false, ErrBucket
+}
+
+// sMove records the move of item as a removal from the source set and an
+// addition to the destination set, so that it is written on commit and
+// discarded on rollback like every other change.
+func (tx *Tx) sMove(srcBucket string, srcKey []byte, dstBucket string, dstKey, item []byte) (bool, error) {
+	if !tx.writable {
+		return false, ErrTxNotWritable
+	}
+
+	isMember, err := tx.SIsMember(srcBucket, srcKey, item)
+	if err != nil {
+		return false, err
+	}
+	if !isMember {
+		return false, ErrSetMemberNotExist
+	}
+
+	if srcBucket == dstBucket && bytes.Equal(srcKey, dstKey) {
+		return true, nil
+	}
+
+	if err := tx.sPut(dstBucket, dstKey, DataSetFlag, item); err != nil {
+		return false, err
+	}
+	if err := tx.sPut(srcBucket, srcKey, DataDeleteFlag, item); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // SMoveByTwoBuckets moves member from the set at source to the set at destination in two buckets.
@@ -382,24 +415,7 @@ func (tx *Tx) SMoveByTwoBuckets(bucket1 string, key1 []byte, bucket2 string, key
 		return false, ErrNotFoundKeyInBucket(bucket2, key2)
 	}
 
-	hash, err := utils.GetFnv32(item)
-	if err != nil {
-		return false, err
-	}
-
-	if r, ok := set2.M[string(key2)][hash]; !ok {
-		err := set2.SAdd(string(key2), [][]byte{item}, []*core.Record{r})
-		if err != nil {
-			return false, err
-		}
-	}
-
-	err = set1.SRem(string(key1), item)
-	if err != nil {
-		return false, err
-	}
-
-	return true, nil
+	return tx.sMove(bucket1, key1, bucket2, key2, item)
 }
 
 // SUnionByOneBucket the members of the set resulting from the union of all the given sets in one bucket.
