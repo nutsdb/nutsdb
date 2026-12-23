@@ -21,6 +21,7 @@ import (
 
 	"github.com/nutsdb/nutsdb/internal/testutils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTx_SAdd(t *testing.T) {
@@ -281,6 +282,99 @@ func TestTx_SMoveByTwoBuckets(t *testing.T) {
 		txSMoveByTwoBuckets(t, db, fmt.Sprintf(fakeBucket, 1), key1, bucket2, key2, val2, false, ErrBucketNotExist)
 		txSMoveByTwoBuckets(t, db, bucket1, key1, fmt.Sprintf(fakeBucket, 2), key2, val2, false, ErrBucketNotExist)
 		txSMoveByTwoBuckets(t, db, fmt.Sprintf(fakeBucket, 1), key1, fmt.Sprintf(fakeBucket, 2), key2, val2, false, ErrBucketNotExist)
+	})
+}
+
+func TestTx_SMove_CommitRollbackAndReopen(t *testing.T) {
+	src, dst := []byte("src"), []byte("dst")
+	item, other := []byte("item"), []byte("other")
+
+	moves := map[string]struct {
+		dstBucket string
+		move      func(tx *Tx, dstKey, item []byte) (bool, error)
+	}{
+		"one bucket": {"bucket1", func(tx *Tx, dstKey, item []byte) (bool, error) {
+			return tx.SMoveByOneBucket("bucket1", src, dstKey, item)
+		}},
+		"two buckets": {"bucket2", func(tx *Tx, dstKey, item []byte) (bool, error) {
+			return tx.SMoveByTwoBuckets("bucket1", src, "bucket2", dstKey, item)
+		}},
+	}
+
+	for name, tt := range moves {
+		t.Run(name, func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			db, err := Open(opts)
+			require.NoError(t, err)
+
+			check := func(moved bool) {
+				t.Helper()
+				require.NoError(t, db.View(func(tx *Tx) error {
+					srcItems, err := tx.SMembers("bucket1", src)
+					require.NoError(t, err)
+					dstItems, err := tx.SMembers(tt.dstBucket, dst)
+					require.NoError(t, err)
+					if moved {
+						assert.ElementsMatch(t, [][]byte{other}, srcItems)
+						assert.ElementsMatch(t, [][]byte{item, other}, dstItems)
+					} else {
+						assert.ElementsMatch(t, [][]byte{item, other}, srcItems)
+						assert.ElementsMatch(t, [][]byte{other}, dstItems)
+					}
+					return nil
+				}))
+			}
+
+			txCreateBucket(t, db, DataStructureSet, "bucket1", nil)
+			txCreateBucket(t, db, DataStructureSet, "bucket2", nil)
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				if err := tx.SAdd("bucket1", src, item, other); err != nil {
+					return err
+				}
+				return tx.SAdd(tt.dstBucket, dst, other)
+			}))
+
+			// A rolled back move leaves both sets alone.
+			tx, err := db.Begin(true)
+			require.NoError(t, err)
+			ok, err := tt.move(tx, dst, item)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.NoError(t, tx.Rollback())
+			check(false)
+
+			// A read-only transaction cannot move anything.
+			require.NoError(t, db.View(func(tx *Tx) error {
+				_, err := tt.move(tx, dst, item)
+				assert.ErrorIs(t, err, ErrTxNotWritable)
+				return nil
+			}))
+			check(false)
+
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				_, err := tt.move(tx, dst, []byte("missing"))
+				assert.ErrorIs(t, err, ErrSetMemberNotExist)
+				_, err = tt.move(tx, dst, item)
+				return err
+			}))
+			check(true)
+
+			require.NoError(t, db.Close())
+			db, err = Open(opts)
+			require.NoError(t, err)
+			check(true)
+			require.NoError(t, db.Close())
+		})
+	}
+
+	// Moving a member onto its own set keeps it.
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		txCreateBucket(t, db, DataStructureSet, "bucket", nil)
+		txSAdd(t, db, "bucket", src, item, nil, nil)
+		txSMoveByOneBucket(t, db, "bucket", src, src, item, true, nil)
+		txSMoveByTwoBuckets(t, db, "bucket", src, "bucket", src, item, true, nil)
+		txSIsMember(t, db, "bucket", src, item, true)
 	})
 }
 
