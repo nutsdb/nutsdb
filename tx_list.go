@@ -390,7 +390,7 @@ func (tx *Tx) LTrim(bucket string, key []byte, start, end int) error {
 	buffer.Write([]byte(strconv2.IntToStr(start)))
 	newKey := buffer.Bytes()
 
-	return tx.push(bucket, newKey, DataLTrimFlag, []byte(strconv2.IntToStr(end)))
+	return tx.push(bucket, newKey, DataLTrimFlag, encodeLTrimEnd(start, end))
 }
 
 // LRemByIndex remove the list element at specified index

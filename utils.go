@@ -48,6 +48,24 @@ func splitStringIntStr(str, separator string) (string, int) {
 	return firstItem, secondItem
 }
 
+// encodeLTrimEnd encodes the end index of an LTrim record. If start or end
+// counts from the end of the list, the value starts with SeparatorForListKey.
+// Older versions wrote negative indexes without that mark and applied them as
+// plain offsets, so their records must keep that meaning when they are replayed.
+func encodeLTrimEnd(start, end int) []byte {
+	value := strconv2.IntToStr(end)
+	if start < 0 || end < 0 {
+		value = SeparatorForListKey + value
+	}
+	return []byte(value)
+}
+
+func decodeLTrimEnd(value string) (end int, fromTail bool) {
+	value, fromTail = strings.CutPrefix(value, SeparatorForListKey)
+	end, _ = strconv2.StrToInt(value)
+	return end, fromTail
+}
+
 func splitIntIntStr(str, separator string) (int, int) {
 	strList := strings.Split(str, separator)
 	firstItem, _ := strconv2.StrToInt(strList[0])

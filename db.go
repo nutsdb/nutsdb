@@ -1385,8 +1385,11 @@ func (db *DB) buildListIdx(record *core.Record, entry *core.Entry) error {
 			_, err = l.RPop(string(key))
 		case DataLTrimFlag:
 			newKey, start := splitStringIntStr(string(key), SeparatorForListKey)
-			end, _ := strconv2.StrToInt(string(val))
-			err = l.LTrim(newKey, start, end)
+			if end, fromTail := decodeLTrimEnd(string(val)); fromTail {
+				err = l.LTrimFromTail(newKey, start, end)
+			} else {
+				err = l.LTrim(newKey, start, end)
+			}
 		case DataLRemByIndex:
 			indexes, _ := utils.UnmarshalInts(val)
 			err = l.LRemByIndex(string(key), indexes)
