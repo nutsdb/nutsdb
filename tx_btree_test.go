@@ -274,6 +274,101 @@ func TestTx_RangeScan(t *testing.T) {
 	})
 }
 
+func TestTx_RangeScanAndMaxMinKeyWithPendingWrites(t *testing.T) {
+	bucket := "bucket"
+	b := func(s string) []byte { return []byte(s) }
+	bs := func(items ...string) (res [][]byte) {
+		for _, item := range items {
+			res = append(res, []byte(item))
+		}
+		return
+	}
+
+	tests := []struct {
+		name     string
+		write    func(tx *Tx) error
+		keys     [][]byte
+		values   [][]byte
+		min, max string
+	}{
+		{"overwrite first", func(tx *Tx) error {
+			return tx.Put(bucket, b("a"), b("new"), Persistent)
+		}, bs("a", "c", "e"), bs("new", "3", "5"), "a", "e"},
+		{"overwrite last", func(tx *Tx) error {
+			return tx.Put(bucket, b("e"), b("new"), Persistent)
+		}, bs("a", "c", "e"), bs("1", "3", "new"), "a", "e"},
+		{"overwrite all and add", func(tx *Tx) error {
+			return tx.MSet(bucket, Persistent, b("a"), b("x"), b("c"), b("y"), b("d"), b("n"), b("e"), b("z"))
+		}, bs("a", "c", "d", "e"), bs("x", "y", "n", "z"), "a", "e"},
+		{"delete first", func(tx *Tx) error {
+			return tx.Delete(bucket, b("a"))
+		}, bs("c", "e"), bs("3", "5"), "c", "e"},
+		{"delete last", func(tx *Tx) error {
+			return tx.Delete(bucket, b("e"))
+		}, bs("a", "c"), bs("1", "3"), "a", "c"},
+		{"put and delete new key", func(tx *Tx) error {
+			if err := tx.Put(bucket, b("z"), b("26"), Persistent); err != nil {
+				return err
+			}
+			return tx.Delete(bucket, b("z"))
+		}, bs("a", "c", "e"), bs("1", "3", "5"), "a", "e"},
+	}
+
+	for _, mode := range []EntryIdxMode{HintKeyValAndRAMIdxMode, HintKeyAndRAMIdxMode} {
+		opts := DefaultOptions
+		opts.Dir = t.TempDir()
+		opts.EntryIdxMode = mode
+		runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+			txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+			txPut(t, db, bucket, b("a"), b("1"), Persistent, nil, nil)
+			txPut(t, db, bucket, b("c"), b("3"), Persistent, nil, nil)
+			txPut(t, db, bucket, b("e"), b("5"), Persistent, nil, nil)
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					tx, err := db.Begin(true)
+					require.NoError(t, err)
+					defer func() { require.NoError(t, tx.Rollback()) }()
+					require.NoError(t, tt.write(tx))
+
+					keys, values, err := tx.RangeScanEntries(bucket, b("a"), b("z"), true, true)
+					require.NoError(t, err)
+					assert.Equal(t, tt.keys, keys)
+					assert.Equal(t, tt.values, values)
+
+					keys, values, err = tx.RangeScanEntries(bucket, b("a"), b("z"), true, false)
+					require.NoError(t, err)
+					assert.Equal(t, tt.keys, keys)
+					assert.Nil(t, values)
+
+					minKey, err := tx.GetMinKey(bucket)
+					require.NoError(t, err)
+					assert.Equal(t, tt.min, string(minKey))
+					maxKey, err := tx.GetMaxKey(bucket)
+					require.NoError(t, err)
+					assert.Equal(t, tt.max, string(maxKey))
+				})
+			}
+
+			t.Run("delete all", func(t *testing.T) {
+				tx, err := db.Begin(true)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, tx.Rollback()) }()
+				for _, key := range bs("a", "c", "e") {
+					require.NoError(t, tx.Delete(bucket, key))
+				}
+
+				_, err = tx.RangeScan(bucket, b("a"), b("z"))
+				assert.ErrorIs(t, err, ErrRangeScan)
+				_, err = tx.GetMinKey(bucket)
+				assert.ErrorIs(t, err, ErrKeyNotFound)
+				_, err = tx.GetMaxKey(bucket)
+				assert.ErrorIs(t, err, ErrKeyNotFound)
+			})
+		})
+	}
+}
+
 func TestTx_PrefixScan(t *testing.T) {
 	bucket := "bucket_for_prefix_scan"
 
