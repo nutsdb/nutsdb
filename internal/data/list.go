@@ -290,7 +290,7 @@ func (l *List) RPeek(key string) (*core.Item[core.Record], error) {
 }
 
 func (l *List) peek(key string, isLeft bool) (*core.Item[core.Record], error) {
-	if l.IsExpire(key) {
+	if l.IsExpiredReadOnly(key) {
 		return nil, ErrListNotFound
 	}
 	list, ok := l.Items[key]
@@ -481,7 +481,9 @@ func (l *List) nowMillis() uint64 {
 	return uint64(ms)
 }
 
-func (l *List) isExpireAt(key string, nowMillis uint64) bool {
+// isExpiredAt reports whether the list has expired at nowMillis without
+// changing any state, so it is safe under a shared lock.
+func (l *List) isExpiredAt(key string, nowMillis uint64) bool {
 	if l == nil {
 		return false
 	}
@@ -491,7 +493,20 @@ func (l *List) isExpireAt(key string, nowMillis uint64) bool {
 		return false
 	}
 
-	if !IsListTTLExpired(ttl, l.TimeStamp[key], nowMillis) {
+	return IsListTTLExpired(ttl, l.TimeStamp[key], nowMillis)
+}
+
+// IsExpiredReadOnly reports whether the list has expired but, unlike IsExpire,
+// leaves it in place. Read transactions share the database lock and must use
+// this method.
+func (l *List) IsExpiredReadOnly(key string) bool {
+	return l.isExpiredAt(key, l.nowMillis())
+}
+
+// IsExpire reports whether the list has expired and drops it if so. The caller
+// must hold the database lock exclusively.
+func (l *List) IsExpire(key string) bool {
+	if !l.IsExpiredReadOnly(key) {
 		return false
 	}
 
@@ -503,12 +518,8 @@ func (l *List) isExpireAt(key string, nowMillis uint64) bool {
 	return true
 }
 
-func (l *List) IsExpire(key string) bool {
-	return l.isExpireAt(key, l.nowMillis())
-}
-
 func (l *List) Size(key string) (int, error) {
-	if l.IsExpire(key) {
+	if l.IsExpiredReadOnly(key) {
 		return 0, ErrListNotFound
 	}
 	if _, ok := l.Items[key]; !ok {
@@ -528,7 +539,7 @@ func (l *List) IsEmpty(key string) (bool, error) {
 
 func (l *List) GetListTTL(key string) (uint32, error) {
 	now := l.nowMillis()
-	if l.isExpireAt(key, now) {
+	if l.isExpiredAt(key, now) {
 		return 0, ErrListNotFound
 	}
 
