@@ -1424,7 +1424,7 @@ func listEntryUserKey(entry *core.Entry) (string, bool) {
 }
 
 func (db *DB) buildListLRemIdx(value []byte, l *data.List, key []byte) error {
-	count, newValue := splitIntStringStr(string(value), SeparatorForListKey)
+	count, newValue := decodeLRemValue(string(value))
 
 	return l.LRem(string(key), count, func(r *core.Record) (bool, error) {
 		v, err := db.getValueByRecord(r)
