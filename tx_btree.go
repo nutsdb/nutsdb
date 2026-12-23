@@ -162,10 +162,13 @@ func (tx *Tx) getMaxOrMinKey(bucket string, isMax bool) ([]byte, error) {
 			found bool
 		)
 
+		notDeleted := func(item *core.Item[core.Record]) bool {
+			return !tx.isPendingDelete(bucket, item.Key)
+		}
 		if isMax {
-			item, found = idx.Max()
+			item, found = idx.MaxWhere(notDeleted)
 		} else {
-			item, found = idx.Min()
+			item, found = idx.MinWhere(notDeleted)
 		}
 
 		if !found {
@@ -301,7 +304,7 @@ func (tx *Tx) RangeScanEntries(bucket string, start, end []byte, includeKeys, in
 	bucketId := b.Id
 	pendingKeys, pendingValues := tx.pendingWrites.getDataByRange(start, end, b.Name)
 	if index, ok := tx.db.Index.BTree.exist(bucketId); ok {
-		records := index.Range(start, end)
+		records := tx.dropPendingDeletes(bucket, index.Range(start, end))
 
 		needKeysForMerge := includeKeys || len(pendingKeys) > 0
 
@@ -312,6 +315,10 @@ func (tx *Tx) RangeScanEntries(bucket string, start, end []byte, includeKeys, in
 			// If there is no item in pending and persist db,
 			// return error itself.
 			return nil, nil, err
+		}
+		if !includeValues && len(pendingKeys) > 0 {
+			// mergeKeyValues expects one value per key.
+			values = make([][]byte, len(keys))
 		}
 	}
 
@@ -335,6 +342,26 @@ func (tx *Tx) RangeScanEntries(bucket string, start, end []byte, includeKeys, in
 	}
 
 	return
+}
+
+// isPendingDelete reports whether key has been deleted in the current Tx.
+func (tx *Tx) isPendingDelete(bucket string, key []byte) bool {
+	status, _ := tx.findEntryAndItsStatus(DataStructureBTree, bucket, string(key))
+	return status == EntryDeleted
+}
+
+// dropPendingDeletes returns records without the keys deleted in the current Tx.
+func (tx *Tx) dropPendingDeletes(bucket string, records []*core.Record) []*core.Record {
+	if len(tx.pendingWrites.entriesInBTree[bucket]) == 0 {
+		return records
+	}
+	kept := make([]*core.Record, 0, len(records))
+	for _, record := range records {
+		if !tx.isPendingDelete(bucket, record.Key) {
+			kept = append(kept, record)
+		}
+	}
+	return kept
 }
 
 // RangeScan query a range at given bucket, start and end slice.

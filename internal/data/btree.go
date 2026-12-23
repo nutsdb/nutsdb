@@ -171,6 +171,16 @@ func (bt *BTree) Max() (*core.Item[core.Record], bool) {
 	return bt.scan().Descending().First()
 }
 
+// MinWhere returns the minimum key record accepted by filter, skipping expired ones.
+func (bt *BTree) MinWhere(filter func(*core.Item[core.Record]) bool) (*core.Item[core.Record], bool) {
+	return bt.scan().Ascending().Where(filter).First()
+}
+
+// MaxWhere returns the maximum key record accepted by filter, skipping expired ones.
+func (bt *BTree) MaxWhere(filter func(*core.Item[core.Record]) bool) (*core.Item[core.Record], bool) {
+	return bt.scan().Descending().Where(filter).First()
+}
+
 func (bt *BTree) Iter() btree.IterG[*core.Item[core.Record]] {
 	return bt.index.Iter()
 }
