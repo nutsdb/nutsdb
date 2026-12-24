@@ -69,3 +69,25 @@ func Test_fileRecovery_readBucket(t *testing.T) {
 	assert.Equal(t, readBucket.Name, "bucket_1")
 	_ = fr.release()
 }
+
+func Test_fileRecovery_readBucketCorruption(t *testing.T) {
+	badCRC := (&core.Bucket{Meta: &core.BucketMeta{Op: core.BucketInsertOperation}, Id: 1}).Encode()
+	badCRC[0] ^= 1
+	for _, tc := range []struct {
+		data []byte
+		want error
+	}{
+		{append(make([]byte, 8192), 1), core.ErrBucketCrcInvalid},
+		{badCRC, core.ErrBucketCrcInvalid},
+		{[]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0}, core.ErrPayLoadSizeMismatch},
+		{[]byte{1, 0, 0, 0, 1, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5}, core.ErrPayLoadSizeMismatch},
+	} {
+		path := filepath.Join(t.TempDir(), BucketStoreFileName)
+		require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+		fr, err := newFileRecovery(path, 4096)
+		require.NoError(t, err)
+		assert.NotPanics(t, func() { _, err = fr.readBucket() })
+		assert.ErrorIs(t, err, tc.want)
+		require.NoError(t, fr.release())
+	}
+}

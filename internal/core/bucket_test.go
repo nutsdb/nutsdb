@@ -31,3 +31,11 @@ func TestBucket_DecodeAndDecode(t *testing.T) {
 	crc := decodeBucket.GetCRC(bytes[:BucketMetaSize], bytes[BucketMetaSize:])
 	assert.Equal(t, decodeBucket.Meta.Crc, crc)
 }
+
+func TestBucket_DecodeShortPayload(t *testing.T) {
+	var b Bucket
+	for n := 0; n < IdSize+DsSize; n++ {
+		assert.NotPanics(t, func() { assert.ErrorIs(t, b.Decode(make([]byte, n)), ErrPayLoadSizeMismatch) }, "payload length %d", n)
+	}
+	assert.NoError(t, b.Decode(make([]byte, IdSize+DsSize)))
+}

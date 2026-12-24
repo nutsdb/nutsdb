@@ -209,3 +209,37 @@ func TestBucketManager_NoSyncWhenDisabled(t *testing.T) {
 	}))
 	r.Equal(0, syncCalls, "creating a bucket with SyncEnable=false must not fsync bucket.Meta")
 }
+
+func TestBucketManager_RecoveryZeroTail(t *testing.T) {
+	r := require.New(t)
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	opts.SegmentSize = MB
+	db, err := Open(opts)
+	r.NoError(err)
+	txNewBucket(t, db, "old", DataStructureBTree, nil, nil)
+	txPut(t, db, "old", []byte("k"), []byte("v1"), Persistent, nil, nil)
+
+	r.NoError(db.Close())
+
+	// Model a file extension that reached disk without the bucket record.
+	path := filepath.Join(opts.Dir, BucketStoreFileName)
+	fd, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	r.NoError(err)
+	_, err = fd.Write(make([]byte, 64))
+	r.NoError(err)
+	r.NoError(fd.Close())
+
+	r.NotPanics(func() { db, err = Open(opts) })
+	r.NoError(err)
+	txGet(t, db, "old", []byte("k"), []byte("v1"), nil)
+	txNewBucket(t, db, "new", DataStructureBTree, nil, nil)
+	txPut(t, db, "new", []byte("k"), []byte("v2"), Persistent, nil, nil)
+	r.NoError(db.Close())
+
+	db, err = Open(opts)
+	r.NoError(err)
+	txGet(t, db, "old", []byte("k"), []byte("v1"), nil)
+	txGet(t, db, "new", []byte("k"), []byte("v2"), nil)
+	r.NoError(db.Close())
+}
