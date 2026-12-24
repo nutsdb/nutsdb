@@ -154,6 +154,18 @@ func (fr *fileRecovery) readBucket() (b *core.Bucket, err error) {
 	}
 	meta := new(core.BucketMeta)
 	meta.Decode(buf)
+	if *meta == (core.BucketMeta{}) {
+		// A zero header is only an end marker if the entire suffix is zero.
+		for {
+			c, err := fr.reader.ReadByte()
+			if err != nil {
+				return nil, err
+			}
+			if c != 0 {
+				return nil, core.ErrBucketCrcInvalid
+			}
+		}
+	}
 	bucket := new(core.Bucket)
 	bucket.Meta = meta
 	dataBuf := make([]byte, meta.Size)
