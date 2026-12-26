@@ -651,6 +651,12 @@ func (sl *SkipList) searchReverse(nodes []*SkipListNode, excludeStart, excludeEn
 		}
 	}
 
+	// Every member scores above end, so the walk stopped at the header,
+	// which is not a member and must not be returned.
+	if x == sl.header {
+		return nodes
+	}
+
 	for x != nil && limit > 0 {
 		if excludeStart {
 			if x.score <= start {
