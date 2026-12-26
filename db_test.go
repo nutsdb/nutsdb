@@ -514,7 +514,7 @@ func txSPop(t *testing.T, db *DB, bucket string, key []byte, expectErr error) {
 }
 
 func txSMoveByOneBucket(t *testing.T, db *DB, bucket1 string, key1, key2, val []byte, expectVal bool, expectErr error) {
-	err := db.View(func(tx *Tx) error {
+	err := db.Update(func(tx *Tx) error {
 		ok, err := tx.SMoveByOneBucket(bucket1, key1, key2, val)
 		if expectErr != nil {
 			assert.ErrorIs(t, err, expectErr)
@@ -528,7 +528,7 @@ func txSMoveByOneBucket(t *testing.T, db *DB, bucket1 string, key1, key2, val []
 }
 
 func txSMoveByTwoBuckets(t *testing.T, db *DB, bucket1 string, key1 []byte, bucket2 string, key2 []byte, val []byte, expectVal bool, expectErr error) {
-	err := db.View(func(tx *Tx) error {
+	err := db.Update(func(tx *Tx) error {
 		ok, err := tx.SMoveByTwoBuckets(bucket1, key1, bucket2, key2, val)
 		if expectErr != nil {
 			assert.ErrorIs(t, err, expectErr)
