@@ -10,16 +10,15 @@ import (
 	"reflect"
 )
 
-var fnvHash = fnv.New32a()
-
+// GetFnv32 returns the 32-bit FNV-1a hash of value. Read transactions call it
+// concurrently, so every call uses its own hash state.
 func GetFnv32(value []byte) (uint32, error) {
+	fnvHash := fnv.New32a()
 	_, err := fnvHash.Write(value)
 	if err != nil {
 		return 0, err
 	}
-	hash := fnvHash.Sum32()
-	fnvHash.Reset()
-	return hash, nil
+	return fnvHash.Sum32(), nil
 }
 
 func ConvertBigEndianBytesToUint64(data []byte) uint64 {
