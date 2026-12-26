@@ -1135,7 +1135,7 @@ func (db *DB) getRecordCount() (int64, error) {
 		for key := range listItem.Items {
 			curLen, err := listItem.Size(key)
 			if errors.Is(err, ErrListNotFound) {
-				// Size already removed the expired list from the index.
+				// Expired lists do not count.
 				continue
 			}
 			if err != nil {

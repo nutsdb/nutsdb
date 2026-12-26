@@ -492,6 +492,11 @@ func (tx *Tx) CheckExpire(bucket string, key []byte) bool {
 		return false
 	}
 
+	if !tx.writable {
+		// Read transactions run concurrently and must not touch the index.
+		return l.IsExpiredReadOnly(string(key))
+	}
+
 	if l.IsExpire(string(key)) {
 		_ = tx.push(bucket, key, DataDeleteFlag)
 		return true

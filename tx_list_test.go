@@ -16,8 +16,10 @@ package nutsdb
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -486,6 +488,57 @@ func TestTx_ExpireList(t *testing.T) {
 		txLRange(t, db, bucket, testutils.GetTestBytes(0), 0, -1, 4, [][]byte{
 			testutils.GetTestBytes(0), testutils.GetTestBytes(1), testutils.GetTestBytes(2), testutils.GetTestBytes(3),
 		}, nil)
+	})
+}
+
+func TestTx_ExpiredListConcurrentReads(t *testing.T) {
+	bucket := "bucket"
+	listKey := func(i int) []byte { return []byte(fmt.Sprintf("list%d", i)) }
+	const lists = 500
+
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			for i := 0; i < lists; i++ {
+				if err := tx.RPush(bucket, listKey(i), []byte("value")); err != nil {
+					return err
+				}
+				if err := tx.ExpireList(bucket, listKey(i), 1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		mc.AdvanceTime(1100 * time.Millisecond)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < lists; i++ {
+					_ = db.View(func(tx *Tx) error {
+						_, err := tx.LSize(bucket, listKey(i))
+						assert.ErrorIs(t, err, ErrListNotFound)
+						_, err = tx.LRange(bucket, listKey(i), 0, -1)
+						assert.ErrorIs(t, err, ErrListNotFound)
+						_, err = tx.LPeek(bucket, listKey(i))
+						assert.ErrorIs(t, err, ErrListNotFound)
+						_, err = tx.GetListTTL(bucket, listKey(i))
+						assert.ErrorIs(t, err, ErrListNotFound)
+						return nil
+					})
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Reading leaves the expired list in place, a write still replaces it.
+		require.Error(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, listKey(0), []byte("new"))
+		}))
+		txPush(t, db, bucket, listKey(0), []byte("new"), false, nil, nil)
+		txLRange(t, db, bucket, listKey(0), 0, -1, 1, [][]byte{[]byte("new")}, nil)
 	})
 }
 
