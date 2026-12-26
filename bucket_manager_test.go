@@ -243,3 +243,60 @@ func TestBucketManager_RecoveryZeroTail(t *testing.T) {
 	txGet(t, db, "new", []byte("k"), []byte("v2"), nil)
 	r.NoError(db.Close())
 }
+
+func TestBucketManager_ReopenSyncFailure(t *testing.T) {
+	r := require.New(t)
+	opt := DefaultOptions
+	opt.Dir = t.TempDir()
+	opt.SegmentSize = MB
+	opt.SyncEnable = true
+	path := filepath.Join(opt.Dir, BucketStoreFileName)
+	db, err := Open(opt)
+	r.NoError(err)
+	buckets := []string{"first", "second"}
+	for _, name := range buckets {
+		txNewBucket(t, db, name, DataStructureBTree, nil, nil)
+		txPut(t, db, name, []byte("key"), []byte(name), Persistent, nil, nil)
+	}
+	r.NoError(db.Close())
+	before, err := os.ReadFile(path)
+	r.NoError(err)
+	r.NotEmpty(before)
+
+	// Exercise Open's recovery step with a failing catalog sync.
+	injectedErr := errors.New("injected fsync failure")
+	failSync := func(*os.File) error { return injectedErr }
+	bm, err := NewBucketManager(opt.Dir)
+	r.NoError(err)
+	bm.syncFile = failSync
+	recovery := &DB{opt: opt, bucketMgr: bm}
+	assert.ErrorIs(t, recovery.rebuildBucketManager(), injectedErr)
+	r.NoError(bm.Close())
+	after, err := os.ReadFile(path)
+	r.NoError(err)
+	assert.Equal(t, before, after, "recovery changed bucket.Meta")
+
+	db, err = Open(opt)
+	r.NoError(err)
+	db.bucketMgr.syncFile = failSync
+	err = db.Update(func(tx *Tx) error {
+		return tx.DeleteBucket(DataStructureBTree, "first")
+	})
+	assert.ErrorIs(t, err, injectedErr)
+	r.NoError(db.Close())
+	after, err = os.ReadFile(path)
+	r.NoError(err)
+	assert.Equal(t, before, after, "failed delete changed bucket.Meta")
+
+	db, err = Open(opt)
+	r.NoError(err)
+	defer func() { _ = db.Close() }()
+	r.NoError(db.View(func(tx *Tx) error {
+		for _, name := range buckets {
+			value, err := tx.Get(name, []byte("key"))
+			assert.NoError(t, err)
+			assert.Equal(t, []byte(name), value)
+		}
+		return nil
+	}))
+}
