@@ -15,6 +15,7 @@
 package nutsdb
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -1608,24 +1609,22 @@ func (db *DB) handleExpiredKeys(events []*ttl.ExpirationEvent) {
 }
 
 func (db *DB) rebuildBucketManager() error {
-	bucketFilePath := db.opt.Dir + "/" + BucketStoreFileName
-	f, err := newFileRecovery(bucketFilePath, db.opt.BufferSizeOfRecovery)
-	if err != nil {
-		return nil
-	}
+	bm := db.bucketMgr
+	// Read from the freshly opened catalog so recovery and writes use the same file.
+	f := fileRecovery{reader: bufio.NewReaderSize(bm.fd, calBufferSize(db.opt.BufferSizeOfRecovery))}
+	var validEnd int64
 	bucketRequest := make([]*bucketSubmitRequest, 0)
 
 	for {
 		bucket, err := f.readBucket()
 		if err != nil {
-			// whatever which logic branch it will choose, we will release the fd.
-			_ = f.release()
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			} else {
 				return err
 			}
 		}
+		validEnd += core.BucketMetaSize + int64(bucket.Meta.Size)
 		bucketRequest = append(bucketRequest, &bucketSubmitRequest{
 			ds:     bucket.Ds,
 			name:   core.BucketName(bucket.Name),
@@ -1633,11 +1632,14 @@ func (db *DB) rebuildBucketManager() error {
 		})
 	}
 
-	if len(bucketRequest) > 0 {
-		err = db.bucketMgr.SubmitPendingBucketChange(bucketRequest)
-		if err != nil {
-			return err
-		}
+	// Resume writes after the last complete record without rewriting the catalog.
+	if _, err := bm.fd.Seek(validEnd, io.SeekStart); err != nil {
+		return err
+	}
+	bm.applyBucketChanges(bucketRequest)
+	// Records may have been written with syncing disabled on a previous open.
+	if len(bucketRequest) > 0 && bm.syncEnable {
+		return bm.syncFile(bm.fd)
 	}
 	return nil
 }
