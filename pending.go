@@ -130,6 +130,9 @@ func (pending *pendingEntryList) getDataByRange(
 	keys = make([][]byte, 0)
 	values = make([][]byte, 0)
 	for _, v := range mp {
+		if v.Meta.Flag == DataDeleteFlag {
+			continue
+		}
 		if bytes.Compare(start, v.Key) <= 0 && bytes.Compare(v.Key, end) <= 0 {
 			keys = append(keys, v.Key)
 			values = append(values, v.Value)
@@ -185,6 +188,8 @@ func (pending *pendingEntryList) rangeEntries(_ core.Ds, bucketName core.BucketN
 	}
 }
 
+// MaxOrMinKey returns the largest or smallest key that is set in this Tx.
+// Keys deleted in this Tx are left out.
 func (pending *pendingEntryList) MaxOrMinKey(bucketName string, isMax bool) (key []byte, found bool) {
 	var (
 		maxKey       []byte = nil
@@ -196,6 +201,9 @@ func (pending *pendingEntryList) MaxOrMinKey(bucketName string, isMax bool) (key
 		DataStructureBTree,
 		bucketName,
 		func(entry *core.Entry) bool {
+			if entry.Meta.Flag == DataDeleteFlag {
+				return true
+			}
 			maxKey = compareAndReturn(maxKey, entry.Key, 1)
 			minKey = compareAndReturn(minKey, entry.Key, -1)
 			pendingFound = true

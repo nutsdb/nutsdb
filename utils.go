@@ -110,11 +110,11 @@ func mergeKeyValues(
 		if bytes.Compare(k0[cur0], k1[cur1]) <= 0 {
 			keys = append(keys, k0[cur0])
 			values = append(values, v0[cur0])
-			cur0++
 			if bytes.Equal(k0[cur0], k1[cur1]) {
 				// skip k1 item if k0 == k1
 				cur1++
 			}
+			cur0++
 		} else {
 			keys = append(keys, k1[cur1])
 			values = append(values, v1[cur1])
