@@ -90,6 +90,11 @@ func (bm *BucketManager) SubmitPendingBucketChange(reqs []*bucketSubmitRequest) 
 			return err
 		}
 	}
+	bm.applyBucketChanges(reqs)
+	return nil
+}
+
+func (bm *BucketManager) applyBucketChanges(reqs []*bucketSubmitRequest) {
 	for _, req := range reqs {
 		// update the marker info
 		if _, exist := bm.BucketIDMarker[req.name]; !exist {
@@ -110,7 +115,6 @@ func (bm *BucketManager) SubmitPendingBucketChange(reqs []*bucketSubmitRequest) 
 			delete(bm.BucketInfoMapper, req.bucket.Id)
 		}
 	}
-	return nil
 }
 
 type IDGenerator struct {
