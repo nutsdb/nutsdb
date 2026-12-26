@@ -34,11 +34,30 @@ func getDataPath(fID int64, dir string) string {
 	return filepath.Join(dir, strconv2.Int64ToStr(fID)+DataSuffix)
 }
 
-func splitIntStringStr(str, separator string) (int, string) {
-	strList := strings.Split(str, separator)
-	firstItem, _ := strconv2.StrToInt(strList[0])
-	secondItem := strList[1]
-	return firstItem, secondItem
+// encodeLRemValue encodes the count and the value of an LRem record. A leading
+// SeparatorForListKey marks a value that itself contains the separator. Older
+// versions wrote such values without the mark and cut them when applying the
+// record, so their records must keep that effect when they are replayed.
+func encodeLRemValue(count int, value []byte) []byte {
+	var buffer bytes.Buffer
+	if bytes.Contains(value, []byte(SeparatorForListKey)) {
+		buffer.WriteString(SeparatorForListKey)
+	}
+	buffer.WriteString(strconv2.IntToStr(count))
+	buffer.WriteString(SeparatorForListKey)
+	buffer.Write(value)
+	return buffer.Bytes()
+}
+
+func decodeLRemValue(str string) (count int, value string) {
+	if marked, ok := strings.CutPrefix(str, SeparatorForListKey); ok {
+		countStr, value, _ := strings.Cut(marked, SeparatorForListKey)
+		count, _ = strconv2.StrToInt(countStr)
+		return count, value
+	}
+	strList := strings.Split(str, SeparatorForListKey)
+	count, _ = strconv2.StrToInt(strList[0])
+	return count, strList[1]
 }
 
 func splitStringIntStr(str, separator string) (string, int) {

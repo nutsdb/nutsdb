@@ -327,7 +327,7 @@ func (tx *Tx) getListEntryNewAddRecordCount(bucketId core.BucketId, entry *core.
 		indexes, _ := utils.UnmarshalInts([]byte(value))
 		res -= int64(len(l.GetValidIndexes(key, indexes)))
 	case DataLRemFlag:
-		count, newValue := splitIntStringStr(value, SeparatorForListKey)
+		count, newValue := decodeLRemValue(value)
 		removeIndices, err := l.GetRemoveIndexes(key, count, func(r *core.Record) (bool, error) {
 			v, err := tx.db.getValueByRecord(r)
 			if err != nil {

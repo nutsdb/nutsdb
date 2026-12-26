@@ -334,6 +334,48 @@ func TestTx_LRem(t *testing.T) {
 	})
 }
 
+func TestTx_LRem_ValueContainsSeparator(t *testing.T) {
+	bucket := "bucket"
+	key := []byte("key")
+	opts := DefaultOptions
+	opts.Dir = t.TempDir()
+	db, err := Open(opts)
+	require.NoError(t, err)
+
+	txCreateBucket(t, db, DataStructureList, bucket, nil)
+	require.NoError(t, db.Update(func(tx *Tx) error {
+		return tx.RPush(bucket, key, []byte("a"), []byte("a|b"), []byte("a|b|c"), []byte("|"), []byte("d"))
+	}))
+	txLRem(t, db, bucket, key, 0, []byte("a|b"), nil)
+	txLRem(t, db, bucket, key, 0, []byte("|"), nil)
+
+	expect := [][]byte{[]byte("a"), []byte("a|b|c"), []byte("d")}
+	txLRange(t, db, bucket, key, 0, -1, 3, expect, nil)
+
+	require.NoError(t, db.Close())
+	db, err = Open(opts)
+	require.NoError(t, err)
+	txLRange(t, db, bucket, key, 0, -1, 3, expect, nil)
+	require.NoError(t, db.Close())
+}
+
+// Records of older versions carry such values without a mark. Replaying them
+// must have the same effect as before, or later records may no longer apply.
+func TestTx_LRem_OldRecordWithSeparator(t *testing.T) {
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		bucket := "bucket"
+		key := []byte("key")
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, key, []byte("a"), []byte("a|b"))
+		}))
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.push(bucket, key, DataLRemFlag, []byte("0|a|b"))
+		}))
+		txLRange(t, db, bucket, key, 0, -1, 1, [][]byte{[]byte("a|b")}, nil)
+	})
+}
+
 func TestTx_LTrim(t *testing.T) {
 	bucket := "bucket"
 
