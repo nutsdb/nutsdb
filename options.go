@@ -132,7 +132,10 @@ type Options struct {
 	// max write record num
 	MaxWriteRecordCount int64
 
-	// cache size for HintKeyAndRAMIdxMode
+	// HintKeyAndRAMIdxCacheSize is the maximum number of entries (not bytes) kept
+	// in the LRU cache used by HintKeyAndRAMIdxMode. 0 disables the cache.
+	// To approximate a memory budget, divide it by the average entry size
+	// (key + value + per-entry overhead).
 	HintKeyAndRAMIdxCacheSize int
 
 	// TTLConfig contains configuration for TTL expiration handling.
@@ -220,6 +223,8 @@ func WithMaxBatchCount(count int64) Option {
 	}
 }
 
+// WithHintKeyAndRAMIdxCacheSize sets the maximum number of entries (not bytes)
+// cached in HintKeyAndRAMIdxMode. 0 disables the cache.
 func WithHintKeyAndRAMIdxCacheSize(size int) Option {
 	return func(opt *Options) {
 		opt.HintKeyAndRAMIdxCacheSize = size

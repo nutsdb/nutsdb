@@ -21,7 +21,7 @@ About options see here for detail.
 | MaxBatchCount        | `MaxBatchCount` represents max entries in batch.             | int64             |
 | MaxBatchSize         | `MaxBatchSize` represents max batch size in bytes.           | int64             |
 | MaxWriteRecordCount  | `MaxWriteRecordCount` represents max write record number.    | int64             |
-| HintKeyAndRAMIdxCacheSize | Cache size for HintKeyAndRAMIdxMode. When set to 0, caching is disabled. | int |
+| HintKeyAndRAMIdxCacheSize | Maximum number of entries (not bytes) kept in the LRU cache for HintKeyAndRAMIdxMode. When set to 0, caching is disabled. To approximate a memory budget, divide it by the average entry size (key + value + per-entry overhead). | int |
 | TTLConfig            | Configure TTL scanning and batching behavior. BatchSize=100, BatchTimeout=1s, QueueSize=1000 by default. Also includes timing wheel settings: EnableTimingWheel=true, WheelSlotDuration=1s, WheelSize=3600. | struct            |
 | EnableHintFile       | Enable/disable hint file feature.                            | bool              |
 | EnableMergeV2        | Enable/disable Merge V2 algorithm.                           | bool              |
