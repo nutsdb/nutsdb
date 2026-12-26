@@ -253,3 +253,51 @@ func TestStatusManager_CloseTimeoutsWhenGoroutinesHang(t *testing.T) {
 
 	sm.Done()
 }
+
+func TestStatusManager_DuplicateRegistrationKeepsOriginal(t *testing.T) {
+	sm := NewStatusManager(DefaultStatusManagerConfig())
+	original := NewMockComponent("worker")
+	duplicate := NewMockComponent("worker")
+	if err := sm.RegisterComponent("worker", original); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.RegisterComponent("worker", duplicate); err == nil {
+		t.Fatal("expected duplicate registration to fail")
+	}
+
+	if err := sm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if original.GetStartCallCount() != 1 || original.GetStopCallCount() != 1 {
+		t.Fatal("expected the original component to start and stop exactly once")
+	}
+	if duplicate.GetStartCallCount() != 0 || duplicate.GetStopCallCount() != 0 {
+		t.Fatal("the rejected component should not start or stop")
+	}
+}
+
+func TestStatusManager_RejectsRepeatedStart(t *testing.T) {
+	sm := NewStatusManager(DefaultStatusManagerConfig())
+	component := NewMockComponent("worker")
+	if err := sm.RegisterComponent("worker", component); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Start(); err == nil {
+		t.Fatal("expected a second start to fail")
+	}
+	if err := sm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.Start(); err != ErrDBClosed {
+		t.Fatalf("expected ErrDBClosed after close, got %v", err)
+	}
+	if component.GetStartCallCount() != 1 || component.GetStopCallCount() != 1 {
+		t.Fatal("rejected starts should not change the component lifecycle")
+	}
+}
