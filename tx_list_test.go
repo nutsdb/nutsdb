@@ -15,7 +15,9 @@
 package nutsdb
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -405,6 +407,93 @@ func TestTx_LTrim(t *testing.T) {
 			txPush(t, db, bucket, testutils.GetTestBytes(2), testutils.GetTestBytes(i), true, nil, nil)
 		}
 		txLTrim(t, db, bucket, testutils.GetTestBytes(2), 0, -10, ErrStartOrEnd)
+	})
+}
+
+func TestTx_LTrim_NegativeIndexes(t *testing.T) {
+	bucket := "bucket"
+	key := []byte("key")
+
+	tests := []struct {
+		start, end int
+		expect     string
+	}{
+		{0, -1, "abcde"},
+		{1, -1, "bcde"},
+		{0, -2, "abcd"},
+		{-2, -1, "de"},
+		{-100, -1, "abcde"},
+		{-4, 2, "bc"},
+		{-5, 0, "a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%d,%d", tt.start, tt.end), func(t *testing.T) {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			db, err := Open(opts)
+			require.NoError(t, err)
+
+			check := func() {
+				require.NoError(t, db.View(func(tx *Tx) error {
+					items, err := tx.LRange(bucket, key, 0, -1)
+					assert.Equal(t, tt.expect, string(bytes.Join(items, nil)))
+					return err
+				}))
+			}
+
+			txCreateBucket(t, db, DataStructureList, bucket, nil)
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				return tx.RPush(bucket, key, []byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e"))
+			}))
+			txLTrim(t, db, bucket, key, tt.start, tt.end, nil)
+			check()
+
+			require.NoError(t, db.Close())
+			db, err = Open(opts)
+			require.NoError(t, err)
+			check()
+			require.NoError(t, db.Close())
+		})
+	}
+
+	// Keep the newest elements of a list that grows in the same transaction.
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		for _, item := range []string{"a", "b", "c", "d"} {
+			require.NoError(t, db.Update(func(tx *Tx) error {
+				if err := tx.RPush(bucket, key, []byte(item)); err != nil {
+					return err
+				}
+				if item == "a" {
+					return nil
+				}
+				return tx.LTrim(bucket, key, -2, -1)
+			}))
+		}
+		txLRange(t, db, bucket, key, 0, -1, 2, [][]byte{[]byte("c"), []byte("d")}, nil)
+		// -1 is the last element, so this range is empty.
+		txLRange(t, db, bucket, key, -1, 0, 0, nil, ErrStartOrEnd)
+	})
+}
+
+// Records of older versions carry negative indexes without a mark. Replaying
+// them must not bring back elements that were already gone.
+func TestTx_LTrim_OldNegativeRecord(t *testing.T) {
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		bucket := "bucket"
+		key := []byte("key")
+		txCreateBucket(t, db, DataStructureList, bucket, nil)
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, key, []byte("a"), []byte("b"))
+		}))
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.push(bucket, []byte("key|0"), DataLTrimFlag, []byte("-1"))
+		}))
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			return tx.RPush(bucket, key, []byte("c"))
+		}))
+		txLRange(t, db, bucket, key, 0, -1, 1, [][]byte{[]byte("c")}, nil)
 	})
 }
 

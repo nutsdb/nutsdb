@@ -409,6 +409,20 @@ func (l *List) LRem(key string, count int, cmp func(r *core.Record) (bool, error
 	return nil
 }
 
+// LTrimFromTail is like LTrim, but negative start and end count from the end of the list.
+func (l *List) LTrimFromTail(key string, start, end int) error {
+	if l.IsExpire(key) {
+		return ErrListNotFound
+	}
+	list, ok := l.Items[key]
+	if !ok {
+		return ErrListNotFound
+	}
+
+	start, end = resolveIndexes(start, end, list.Count())
+	return l.LTrim(key, start, end)
+}
+
 // LTrim trim an existing list so that it will contain only the specified range of elements specified.
 func (l *List) LTrim(key string, start, end int) error {
 	if l.IsExpire(key) {
@@ -600,18 +614,20 @@ func (l *List) GeneratePushKey(key []byte, isLeft bool) []byte {
 	return utils.EncodeListKey(key, seqValue)
 }
 
+// resolveIndexes converts negative indexes, which count from the end of a list
+// with size elements, to offsets from its head.
+func resolveIndexes(start, end int, size int) (int, int) {
+	if start < 0 {
+		start += size
+	}
+	if end < 0 {
+		end += size
+	}
+	return start, end
+}
+
 func checkBounds(start, end int, size int) (int, int, error) {
-	if start >= 0 && end < 0 {
-		end = size + end
-	}
-
-	if start < 0 && end > 0 {
-		start = size + start
-	}
-
-	if start < 0 && end < 0 {
-		start, end = size+start, size+end
-	}
+	start, end = resolveIndexes(start, end, size)
 
 	if end >= size {
 		end = size - 1

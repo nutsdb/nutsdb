@@ -23,7 +23,6 @@ import (
 
 	"github.com/nutsdb/nutsdb/internal/core"
 	"github.com/nutsdb/nutsdb/internal/utils"
-	"github.com/xujiajun/utils/strconv2"
 )
 
 const (
@@ -341,7 +340,7 @@ func (tx *Tx) getListEntryNewAddRecordCount(bucketId core.BucketId, entry *core.
 		res -= int64(len(removeIndices))
 	case DataLTrimFlag:
 		newKey, start := splitStringIntStr(key, SeparatorForListKey)
-		end, _ := strconv2.StrToInt(value)
+		end, _ := decodeLTrimEnd(value)
 
 		if l.IsExpire(newKey) {
 			return 0, nil
