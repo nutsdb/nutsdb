@@ -1487,9 +1487,16 @@ func (db *DB) managed(writable bool, fn func(tx *Tx) error) (err error) {
 	if err != nil {
 		return err
 	}
+	finished := false
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic when executing tx, err is %+v", r)
+		}
+		if !finished {
+			// fn panicked or called runtime.Goexit, as t.FailNow does. Release the
+			// database lock held by the transaction. This is a no-op if the
+			// transaction is already closed.
+			_ = tx.Rollback()
 		}
 	}()
 
@@ -1504,6 +1511,7 @@ func (db *DB) managed(writable bool, fn func(tx *Tx) error) (err error) {
 			err = fmt.Errorf("%v. Rollback err: %v", err, errRollback)
 		}
 	}
+	finished = true
 
 	return err
 }
