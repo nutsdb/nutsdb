@@ -1309,6 +1309,79 @@ func TestTx_GetAndSetBit(t *testing.T) {
 	})
 }
 
+func TestTx_UpdateStoredValue_AllIdxModes(t *testing.T) {
+	bucket := "bucket"
+	key := []byte("key")
+
+	tests := []struct {
+		name   string
+		value  string
+		update func(tx *Tx) error
+		expect string
+	}{
+		{"Incr", "41", func(tx *Tx) error { return tx.Incr(bucket, key) }, "42"},
+		{"Append", "hello", func(tx *Tx) error { return tx.Append(bucket, key, []byte(" world")) }, "hello world"},
+		{"SetBit", "hello", func(tx *Tx) error { return tx.SetBit(bucket, key, 0, 'j') }, "jello"},
+		{"Persist", "hello", func(tx *Tx) error { return tx.Persist(bucket, key) }, "hello"},
+		{"GetSet", "hello", func(tx *Tx) error {
+			old, err := tx.GetSet(bucket, key, []byte("new"))
+			if err == nil && string(old) != "hello" {
+				return fmt.Errorf("GetSet returned old value %q", old)
+			}
+			return err
+		}, "new"},
+	}
+
+	for _, mode := range []EntryIdxMode{HintKeyValAndRAMIdxMode, HintKeyAndRAMIdxMode} {
+		for _, cacheSize := range []int{0, 16} {
+			opts := DefaultOptions
+			opts.Dir = t.TempDir()
+			opts.EntryIdxMode = mode
+			opts.HintKeyAndRAMIdxCacheSize = cacheSize
+			runNutsDBTest(t, &opts, func(t *testing.T, db *DB) {
+				txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+				for _, tt := range tests {
+					t.Run(fmt.Sprintf("%s/mode%d/cache%d", tt.name, mode, cacheSize), func(t *testing.T) {
+						txPut(t, db, bucket, key, []byte(tt.value), 1000, nil, nil)
+
+						// A rolled back update must not be visible.
+						errRollback := errors.New("rollback")
+						err := db.Update(func(tx *Tx) error {
+							if err := tt.update(tx); err != nil {
+								return err
+							}
+							return errRollback
+						})
+						require.ErrorContains(t, err, errRollback.Error())
+						txGet(t, db, bucket, key, []byte(tt.value), nil)
+
+						require.NoError(t, db.Update(tt.update))
+						txGet(t, db, bucket, key, []byte(tt.expect), nil)
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestTx_SetBit_KeepsCallerValue(t *testing.T) {
+	runNutsDBTest(t, nil, func(t *testing.T, db *DB) {
+		bucket := "bucket"
+		key := []byte("key")
+		value := []byte("hello")
+		txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+
+		require.NoError(t, db.Update(func(tx *Tx) error {
+			if err := tx.Put(bucket, key, value, Persistent); err != nil {
+				return err
+			}
+			return tx.SetBit(bucket, key, 0, 'j')
+		}))
+		assert.Equal(t, "hello", string(value))
+		txGet(t, db, bucket, key, []byte("jello"), nil)
+	})
+}
+
 func TestTx_ValueLen(t *testing.T) {
 	bucket := "bucket"
 	val := []byte("value")

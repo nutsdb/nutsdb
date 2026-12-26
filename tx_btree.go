@@ -15,6 +15,7 @@
 package nutsdb
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/big"
@@ -746,7 +747,8 @@ func (tx *Tx) GetRange(bucket string, key []byte, start, end int) ([]byte, error
 
 // loadValue in order to load value during pending and
 // stored items, we need this function to load value and
-// TTL.
+// TTL. The returned value is a copy, so callers may modify it without touching
+// the index, the value cache or the slice passed to an earlier Put.
 func (tx *Tx) loadValue(
 	rec *core.Record,
 	pendingEntry *core.Entry,
@@ -756,7 +758,12 @@ func (tx *Tx) loadValue(
 		return nil, 0, ErrNotFoundKey
 	}
 	if pendingEntry != nil {
-		return pendingEntry.Value, pendingEntry.Meta.TTL, nil
+		return bytes.Clone(pendingEntry.Value), pendingEntry.Meta.TTL, nil
 	}
-	return rec.Value, rec.TTL, nil
+	// rec.Value is not set in HintKeyAndRAMIdxMode.
+	value, err = tx.db.getValueByRecord(rec)
+	if err != nil {
+		return nil, 0, err
+	}
+	return bytes.Clone(value), rec.TTL, nil
 }
