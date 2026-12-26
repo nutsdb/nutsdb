@@ -86,8 +86,11 @@ func (b *Bucket) Encode() []byte {
 	return buf
 }
 
-// Decode : Meta | BucketId | Ds | BucketName
+// Decode reads a bucket payload: BucketId | Ds | BucketName.
 func (b *Bucket) Decode(bytes []byte) error {
+	if len(bytes) < IdSize+DsSize {
+		return ErrPayLoadSizeMismatch
+	}
 	// parse the payload
 	id := binary.LittleEndian.Uint64(bytes[:IdSize])
 	ds := binary.LittleEndian.Uint16(bytes[IdSize : IdSize+DsSize])
