@@ -700,7 +700,7 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 
 			record := db.createRecordByModeWithFidAndOff(entry.Fid, uint64(entry.Off), &entry.Entry)
 
-			if err = db.buildIdxes(record, &entry.Entry); err != nil {
+			if err := db.buildIdxes(record, &entry.Entry); err != nil && !isNothingToRemove(entry.Entry.Meta.Flag, err) {
 				return err
 			}
 
@@ -1186,6 +1186,21 @@ func (db *DB) buildBTreeIdx(record *core.Record, entry *core.Entry) error {
 	return nil
 }
 
+// isNothingToRemove reports whether applying an entry failed only because the
+// element to remove was already gone, for example when one Tx pops the last
+// element of a list twice. Such an entry has no effect. It is already on disk,
+// so treating it as a failure would make every later Open fail.
+func isNothingToRemove(flag core.DataFlag, err error) bool {
+	switch flag {
+	case DataLPopFlag, DataRPopFlag, DataLRemFlag, DataLRemByIndex, DataLTrimFlag,
+		DataZRemFlag, DataZRemRangeByRankFlag, DataZPopMaxFlag, DataZPopMinFlag:
+	default:
+		return false
+	}
+	return errors.Is(err, ErrListNotFound) || errors.Is(err, ErrEmptyList) ||
+		errors.Is(err, ErrSortedSetIsEmpty) || errors.Is(err, ErrSortedSetMemberNotExist)
+}
+
 func (db *DB) buildIdxes(record *core.Record, entry *core.Entry) error {
 	meta := entry.Meta
 	switch meta.Ds {
@@ -1302,7 +1317,7 @@ func (db *DB) buildSortedSetIdx(record *core.Record, entry *core.Entry) error {
 
 	// We don't need to panic if sorted set is not found.
 	if err != nil && !errors.Is(err, ErrSortedSetNotFound) {
-		return fmt.Errorf("when build sortedSetIdx err: %s", err)
+		return fmt.Errorf("when build sortedSetIdx err: %w", err)
 	}
 
 	return nil
@@ -1398,7 +1413,7 @@ func (db *DB) buildListIdx(record *core.Record, entry *core.Entry) error {
 	}
 
 	if err != nil {
-		return fmt.Errorf("when build listIdx err: %s", err)
+		return fmt.Errorf("when build listIdx err: %w", err)
 	}
 
 	return nil
