@@ -489,8 +489,7 @@ func (db *DB) useCachedHintEntry(record *core.Record, item *core.Entry) *core.En
 	return item
 }
 
-func (db *DB) commitTransaction(tx *Tx) error {
-	var err error
+func (db *DB) commitTransaction(tx *Tx) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic when committing tx, err is %+v", r)
@@ -498,34 +497,23 @@ func (db *DB) commitTransaction(tx *Tx) error {
 	}()
 
 	tx.lock()
-	err = tx.Commit()
-	return err
+	return tx.Commit()
 }
 
+// writeRequests commits every request and hands each one its own result.
+// It returns the last error, if any.
 func (db *DB) writeRequests(reqs []*request) error {
 	var err error
-	if len(reqs) == 0 {
-		return nil
-	}
-
-	done := func(err error) {
-		for _, r := range reqs {
-			r.Err = err
-			r.Wg.Done()
+	for _, req := range reqs {
+		req.Err = db.commitTransaction(req.tx)
+		if req.Err != nil {
+			err = req.Err
 		}
 	}
 
 	for _, req := range reqs {
-		tx := req.tx
-
-		cerr := db.commitTransaction(tx)
-
-		if cerr != nil {
-			err = cerr
-		}
+		req.Wg.Done()
 	}
-
-	done(err)
 	return err
 }
 
@@ -557,8 +545,8 @@ func (db *DB) doWrites() {
 	pendingCh := make(chan struct{}, 1)
 	writeRequests := func(reqs []*request) {
 		if err := db.writeRequests(reqs); err != nil {
+			// Every request already carries its own error to its caller.
 			utils.GetLogger().Printf("writeRequests fail, err=%v", err)
-			panic(err)
 		}
 		<-pendingCh
 	}

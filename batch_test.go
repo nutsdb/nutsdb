@@ -1,11 +1,14 @@
 package nutsdb
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/xujiajun/utils/time2"
@@ -348,4 +351,157 @@ func TestWriteBatch_ConcurrentWithUpdate(t *testing.T) {
 	for i := 0; i < goroutines; i++ {
 		require.NoError(t, <-done)
 	}
+}
+
+func openWriteBatchTestDB(t *testing.T, opts ...Option) *DB {
+	t.Helper()
+	db, err := Open(DefaultOptions, append([]Option{WithDir(t.TempDir()), WithSegmentSize(64 * KB)}, opts...)...)
+	require.NoError(t, err)
+	txCreateBucket(t, db, DataStructureBTree, "bucket", nil)
+	return db
+}
+
+func requireBatchValue(t *testing.T, db *DB, key, want string) {
+	t.Helper()
+	require.NoError(t, db.View(func(tx *Tx) error {
+		got, err := tx.Get("bucket", []byte(key))
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+		return nil
+	}))
+}
+
+// A failed commit must reach the caller and leave the database usable. It used
+// to panic in a background goroutine, which ended the whole process.
+func TestWriteBatch_CommitErrorIsReturned(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		key  string
+		size int
+		want error
+	}{
+		{"entry larger than a segment", nil, "large", 128 * KB, ErrDataSizeExceed},
+		{"write limit exceeded", []Option{WithMaxWriteRecordCount(1)}, "second", 1, ErrTxnExceedWriteLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := openWriteBatchTestDB(t, tt.opts...)
+			defer func() { require.NoError(t, db.Close()) }()
+			txPut(t, db, "bucket", []byte("first"), []byte("1"), Persistent, nil, nil)
+
+			wb, err := db.NewWriteBatch()
+			require.NoError(t, err)
+			require.NoError(t, wb.Put("bucket", []byte(tt.key), make([]byte, tt.size), Persistent))
+			require.ErrorIs(t, wb.Flush(), tt.want)
+			require.ErrorIs(t, wb.Error(), tt.want)
+
+			// Another batch can still commit.
+			wb, err = db.NewWriteBatch()
+			require.NoError(t, err)
+			require.NoError(t, wb.Put("bucket", []byte("first"), []byte("2"), Persistent))
+			require.NoError(t, wb.Flush())
+			requireBatchValue(t, db, "first", "2")
+		})
+	}
+}
+
+// Requests are committed in groups, but each one only gets its own result.
+func TestDB_WriteRequestsKeepsErrorsApart(t *testing.T) {
+	db := openWriteBatchTestDB(t)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	newRequest := func(key string, size int) *request {
+		tx, err := db.transactionMgr.BeginTx(true, false)
+		require.NoError(t, err)
+		require.NoError(t, tx.Put("bucket", []byte(key), make([]byte, size), Persistent))
+		req := &request{tx: tx}
+		req.Wg.Add(1)
+		return req
+	}
+	reqs := []*request{newRequest("a", 1), newRequest("large", 128*KB), newRequest("b", 1)}
+
+	require.ErrorIs(t, db.writeRequests(reqs), ErrDataSizeExceed)
+	for _, req := range reqs {
+		req.Wg.Wait()
+	}
+	require.NoError(t, reqs[0].Err)
+	require.ErrorIs(t, reqs[1].Err, ErrDataSizeExceed)
+	require.NoError(t, reqs[2].Err)
+	requireBatchValue(t, db, "a", "\x00")
+	requireBatchValue(t, db, "b", "\x00")
+}
+
+func TestDB_CommitTransactionReturnsPanicAsError(t *testing.T) {
+	db := openWriteBatchTestDB(t)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	tx, err := db.transactionMgr.BeginTx(true, false)
+	require.NoError(t, err)
+	require.NoError(t, tx.Put("bucket", []byte("key"), []byte("value"), Persistent))
+
+	activeFile := db.ActiveFile
+	db.ActiveFile = nil // makes Commit panic
+	err = db.commitTransaction(tx)
+	db.ActiveFile = activeFile
+	require.ErrorContains(t, err, "panic when committing tx")
+}
+
+// Commits of one batch can fail with errors of different types.
+func TestWriteBatch_ErrorsOfDifferentTypes(t *testing.T) {
+	db := openWriteBatchTestDB(t)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	wb, err := db.NewWriteBatch()
+	require.NoError(t, err)
+	first := &fs.PathError{Op: "write", Path: "1.dat", Err: errors.New("no space left on device")}
+	require.NotPanics(t, func() {
+		wb.setError(first)
+		wb.setError(ErrDataSizeExceed)
+	})
+	require.ErrorIs(t, wb.Error(), first, "the first error is kept")
+	require.NoError(t, wb.Cancel())
+}
+
+func TestWriteBatch_FlushAndResetAfterError(t *testing.T) {
+	db := openWriteBatchTestDB(t, WithMaxBatchCount(1))
+
+	wb, err := db.NewWriteBatch()
+	require.NoError(t, err)
+	// The batch is full after one entry, so Put commits in the background.
+	if err := wb.Put("bucket", []byte("large"), make([]byte, 128*KB), Persistent); err != nil {
+		require.ErrorIs(t, err, ErrDataSizeExceed)
+	}
+	require.Eventually(t, func() bool { return wb.Error() != nil }, 5*time.Second, time.Millisecond)
+	require.ErrorIs(t, wb.Flush(), ErrDataSizeExceed)
+	require.Zero(t, db.transactionMgr.GetActiveTxCount(), "a failed Flush must not leave a transaction open")
+
+	require.NoError(t, wb.Reset())
+	require.NoError(t, wb.Error(), "Reset must clear the error of the previous batch")
+	require.NoError(t, wb.Put("bucket", []byte("key"), []byte("value"), Persistent))
+	require.NoError(t, wb.Flush())
+	requireBatchValue(t, db, "key", "value")
+
+	start := time.Now()
+	require.NoError(t, db.Close())
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+// Commits still in flight when Reset is called belong to the previous batch.
+func TestWriteBatch_ResetWithCommitsInFlight(t *testing.T) {
+	db := openWriteBatchTestDB(t, WithMaxBatchCount(1), WithSyncEnable(false))
+	defer func() { require.NoError(t, db.Close()) }()
+
+	wb, err := db.NewWriteBatch()
+	require.NoError(t, err)
+	for i := 0; i < 200; i++ {
+		// The last commit fails, and is likely to be still running.
+		for j := 0; j < 5; j++ {
+			require.NoError(t, wb.Put("bucket", []byte{byte(j)}, []byte("value"), Persistent))
+		}
+		_ = wb.Put("bucket", []byte("large"), make([]byte, 128*KB), Persistent)
+		require.NoError(t, wb.Reset())
+		require.NoError(t, wb.Error())
+	}
+	require.NoError(t, wb.Flush())
 }
