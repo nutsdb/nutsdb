@@ -781,6 +781,8 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 				break
 			}
 
+			// The data may have reached disk before its bucket.Meta append.
+			db.bucketMgr.Gen.CompareAndSetMaxId(entry.Meta.BucketId)
 			entryWhenRecovery := &core.EntryWhenRecovery{
 				Entry: *entry,
 				Fid:   fID,
@@ -1019,6 +1021,7 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 
 	// Phase 1: read, validate and prefetch every entry without mutating the indexes.
 	var staged []hintStagedEntry
+	var maxID uint64
 
 	for {
 		hintEntry, err := reader.Read()
@@ -1037,7 +1040,8 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 			return false, err
 		}
 
-		// Check if bucket exists
+		// Reserve even IDs skipped below, but only publish them on success.
+		maxID = max(maxID, hintEntry.BucketId)
 		if _, err := db.bucketMgr.GetBucketById(hintEntry.BucketId); err != nil {
 			if errors.Is(err, ErrBucketNotExist) {
 				continue // Skip if bucket doesn't exist
@@ -1117,6 +1121,7 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 		}
 	}
 
+	db.bucketMgr.Gen.CompareAndSetMaxId(maxID)
 	db.KeyCount += len(staged)
 
 	return true, nil
