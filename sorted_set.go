@@ -524,6 +524,10 @@ func (sl *SkipList) Put(score SCORE, value []byte, record *core.Record) error {
 		if n.score != score { // score changes, delete and re-insert
 			sl.delete(n.score, n.hash)
 			newNode = sl.insertNode(score, hash, record)
+		} else if sl.cmp(n.record, record) == 0 {
+			// A merge rewrites live members with an unchanged score and then
+			// removes the old file, so the node must follow the new record.
+			n.record = record
 		}
 	} else {
 		newNode = sl.insertNode(score, hash, record)
