@@ -9,20 +9,27 @@ import (
 	"github.com/nutsdb/nutsdb/internal/core"
 )
 
-// fileRecovery use bufio.Reader to read entry
+// fileRecovery scans a data file or bucket metadata file.
 type fileRecovery struct {
-	fd     *os.File
-	reader *bufio.Reader
-	size   int64
-	closed bool
+	fd        *os.File
+	reader    *bufio.Reader
+	size      int64
+	closed    bool
+	readerOff int64 // offset of the next byte during an entry scan
+	header    [core.MaxEntryHeaderSize]byte
 }
 
-func newFileRecovery(path string, bufSize int) (fr *fileRecovery, err error) {
+// Data files are preallocated. Limit read-ahead so that finding the end of
+// a short log doesn't require reading megabytes of the unused suffix.
+func newFileRecovery(path string, bufSize int) (*fileRecovery, error) {
+	return openRecoveryFile(path, min(calBufferSize(bufSize), 64*KB))
+}
+
+func openRecoveryFile(path string, bufSize int) (fr *fileRecovery, err error) {
 	fd, err := os.OpenFile(path, os.O_RDWR, os.ModePerm)
 	if err != nil {
 		return nil, err
 	}
-	bufSize = calBufferSize(bufSize)
 	fileInfo, err := fd.Stat()
 	if err != nil {
 		return nil, err
@@ -48,25 +55,23 @@ func (fr *fileRecovery) readEntryWithSize(off int64) (e *core.Entry, entryLen in
 	if off >= fr.size {
 		return nil, 0, io.EOF
 	}
-	var size int64 = core.MaxEntryHeaderSize
-	// Since core.MaxEntryHeaderSize may be larger than the actual Header, it needs to be calculated
-	if off+size > fr.size {
-		size = fr.size - off
+	if off < 0 {
+		return nil, 0, os.ErrInvalid
 	}
 
-	buf := make([]byte, size)
-	_, err = fr.fd.Seek(off, 0)
-	if err != nil {
+	// Keep isolated reads from disturbing the scan or fetching a whole buffer.
+	buf := fr.header[:min(int64(len(fr.header)), fr.size-off)]
+	sequential := off == fr.readerOff && !fr.closed && len(buf) <= fr.reader.Size()
+	if sequential {
+		// Peek can extend into the next record. Save the bytes for CRC
+		// verification before advancing the reader.
+		peek, err := fr.reader.Peek(len(buf))
+		if err != nil {
+			return nil, 0, err
+		}
+		copy(buf, peek)
+	} else if _, err := fr.fd.ReadAt(buf, off); err != nil {
 		return nil, 0, err
-	}
-
-	nRead, err := fr.fd.Read(buf)
-	if err != nil {
-		return nil, 0, err
-	}
-	if int64(nRead) < size {
-		buf = buf[:nRead]
-		size = int64(nRead)
 	}
 
 	e = new(core.Entry)
@@ -89,17 +94,19 @@ func (fr *fileRecovery) readEntryWithSize(off int64) (e *core.Entry, entryLen in
 	}
 	entryLen = headerSize + payloadSize
 
-	headerBuf := buf[:headerSize]
-	remainingBuf := buf[headerSize:]
-
 	dataBuf := make([]byte, payloadSize)
-	excessSize := size - headerSize
-
-	if payloadSize <= excessSize {
-		copy(dataBuf, remainingBuf[:payloadSize])
-	} else {
-		copy(dataBuf, remainingBuf)
-		if _, err := io.ReadFull(fr.fd, dataBuf[excessSize:]); err != nil {
+	copied := copy(dataBuf, buf[headerSize:])
+	consumed := headerSize + int64(copied)
+	if sequential {
+		// Discard only bytes belonging to this entry, all already peeked.
+		_, _ = fr.reader.Discard(int(consumed))
+		n, err := io.ReadFull(fr.reader, dataBuf[copied:])
+		fr.readerOff += consumed + int64(n)
+		if err != nil {
+			return nil, entryLen, err
+		}
+	} else if copied < len(dataBuf) {
+		if _, err := fr.fd.ReadAt(dataBuf[copied:], off+consumed); err != nil {
 			return nil, entryLen, err
 		}
 	}
@@ -109,7 +116,7 @@ func (fr *fileRecovery) readEntryWithSize(off int64) (e *core.Entry, entryLen in
 		return nil, entryLen, err
 	}
 
-	crc := e.GetCrc(headerBuf)
+	crc := e.GetCrc(buf[:headerSize])
 	if crc != e.Meta.Crc {
 		return nil, entryLen, ErrCrc
 	}
@@ -204,6 +211,7 @@ func (fr *fileRecovery) zeroTail(off int64) error {
 	if off < 0 || off >= fr.size {
 		return nil
 	}
+	fr.readerOff = -1 // Tail writes invalidate any buffered entries.
 	const chunkSize = 32 * 1024
 	buf := make([]byte, chunkSize)
 	zeros := make([]byte, chunkSize)

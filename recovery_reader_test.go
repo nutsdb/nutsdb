@@ -1,6 +1,7 @@
 package nutsdb
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,7 +22,11 @@ func Test_readEntry(t *testing.T) {
 
 	expect := core.NewEntry().WithKey([]byte("key")).WithMeta(meta).WithValue([]byte("val"))
 
-	_, err = fd.Write(expect.Encode())
+	small := expect.Encode()
+	value := bytes.Repeat([]byte("v"), 10*KB)
+	large := core.NewEntry().WithKey(expect.Key).WithValue(value).
+		WithMeta(core.NewMetaData().WithKeySize(meta.KeySize).WithValueSize(uint32(len(value))).WithBucketId(1)).Encode()
+	_, err = fd.Write(bytes.Join([][]byte{small, large, small}, nil))
 	require.NoError(t, err)
 
 	f, err := newFileRecovery(path, 4096)
@@ -29,8 +34,23 @@ func Test_readEntry(t *testing.T) {
 
 	entry, err := f.readEntry(0)
 	require.NoError(t, err)
+	require.NotNil(t, entry)
 
-	assert.Equal(t, expect.Encode(), entry.Encode())
+	// Jump to the last entry, then resume the scan across a buffer refill.
+	require.Positive(t, f.reader.Buffered())
+	last := int64(len(small) + len(large))
+	for _, tc := range []struct {
+		off  int64
+		want []byte
+	}{
+		{last, small}, {expect.Size(), large}, {last, small}, {expect.Size(), large},
+	} {
+		got, err := f.readEntry(tc.off)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, tc.want, got.Encode())
+	}
+	assert.Equal(t, small, entry.Encode())
 
 	require.NoError(t, f.release())
 	require.NoError(t, fd.Close())
