@@ -210,6 +210,53 @@ func TestBucketManager_NoSyncWhenDisabled(t *testing.T) {
 	r.Equal(0, syncCalls, "creating a bucket with SyncEnable=false must not fsync bucket.Meta")
 }
 
+func TestBucketManager_RecoveryMissingBucket(t *testing.T) {
+	for _, mode := range []string{"data", "hint"} {
+		r := require.New(t)
+		opts := DefaultOptions
+		opts.Dir = t.TempDir()
+		opts.SegmentSize = MB
+		opts.EnableHintFile = mode == "hint"
+
+		db, err := Open(opts)
+		r.NoError(err)
+		r.NoError(db.Update(func(tx *Tx) error {
+			if err := tx.NewKVBucket("old"); err != nil {
+				return err
+			}
+			return tx.Put("old", []byte("stale"), []byte("old value"), Persistent)
+		}))
+		if opts.EnableHintFile {
+			r.NoError(db.rotateActiveFile())
+			r.NoError(db.buildHintFilesAfterMerge(0, 0))
+		}
+		r.NoError(db.Close())
+
+		// The data was written but the bucket creation did not reach disk.
+		r.NoError(os.Truncate(filepath.Join(opts.Dir, BucketStoreFileName), 0))
+
+		db, err = Open(opts)
+		r.NoError(err)
+		r.False(db.bucketMgr.ExistBucket(DataStructureBTree, "old"))
+		txNewBucket(t, db, "new", DataStructureBTree, nil, nil)
+		txPut(t, db, "new", []byte("fresh"), []byte("new value"), Persistent, nil, nil)
+		r.NoError(db.Close())
+
+		for range 2 {
+			db, err = Open(opts)
+			r.NoError(err)
+			err = db.View(func(tx *Tx) error {
+				keys, values, err := tx.GetAll("new")
+				assert.Equal(t, [][]byte{[]byte("fresh")}, keys, "unexpected keys after %s recovery", mode)
+				assert.Equal(t, [][]byte{[]byte("new value")}, values)
+				return err
+			})
+			r.NoError(db.Close())
+			r.NoError(err)
+		}
+	}
+}
+
 func TestBucketManager_RecoveryZeroTail(t *testing.T) {
 	r := require.New(t)
 	opts := DefaultOptions
