@@ -1609,7 +1609,7 @@ func (db *DB) handleExpiredKeys(events []*ttl.ExpirationEvent) {
 
 func (db *DB) rebuildBucketManager() error {
 	bucketFilePath := db.opt.Dir + "/" + BucketStoreFileName
-	f, err := newFileRecovery(bucketFilePath, db.opt.BufferSizeOfRecovery)
+	f, err := openRecoveryFile(bucketFilePath, calBufferSize(db.opt.BufferSizeOfRecovery))
 	if err != nil {
 		return nil
 	}
