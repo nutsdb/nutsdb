@@ -21,7 +21,7 @@ type WriteBatch struct {
 	txID     uint64 // track tx ID for proper cleanup with TransactionManager
 	db       *DB
 	throttle *Throttle
-	err      atomic.Value
+	err      atomic.Pointer[error] // first commit error
 	finished bool
 }
 
@@ -127,7 +127,7 @@ func (wb *WriteBatch) commit() error {
 	}
 
 	if err := wb.throttle.Do(); err != nil {
-		wb.err.Store(err)
+		wb.setError(err)
 		return err
 	}
 
@@ -138,7 +138,7 @@ func (wb *WriteBatch) commit() error {
 	wb.tx.CommitWith(func(cbErr error) {
 		defer wb.throttle.Done(cbErr)
 		if cbErr != nil {
-			wb.err.Store(cbErr)
+			wb.setError(cbErr)
 		}
 	})
 
@@ -164,18 +164,20 @@ func (wb *WriteBatch) commit() error {
 func (wb *WriteBatch) Flush() error {
 	wb.Lock()
 	err := wb.commit()
+	wb.finished = true
+	// Unregister and close the final transaction, even after a failed commit:
+	// otherwise closing the database would wait for it.
+	wb.db.transactionMgr.UnregisterTx(wb.txID)
+	if wb.tx != nil {
+		wb.tx.setStatusClosed()
+	}
+	wb.Unlock()
 	if err != nil {
-		wb.Unlock()
 		return err
 	}
-	wb.finished = true
-	// Unregister and close the final transaction
-	wb.db.transactionMgr.UnregisterTx(wb.txID)
-	wb.tx.setStatusClosed()
-	wb.Unlock()
 	if err := wb.throttle.Finish(); err != nil {
 		if wb.Error() != nil {
-			return fmt.Errorf("wb.err: %s err: %s", wb.Error(), err)
+			return fmt.Errorf("wb.err: %w err: %w", wb.Error(), err)
 		}
 		return err
 	}
@@ -202,13 +204,24 @@ func (wb *WriteBatch) Reset() error {
 		return err
 	}
 	wb.txID = wb.tx.id
+
+	// Wait for the commits still in flight, so that they cannot report to the
+	// new throttle or leave their error in the new batch.
+	_ = wb.throttle.Finish()
 	wb.throttle = NewThrottle(DefaultThrottleSize)
+	wb.err.Store(nil)
 	return err
 }
 
 // Error returns any errors encountered so far. No commits would be run once an error is detected.
 func (wb *WriteBatch) Error() error {
-	// If the interface conversion fails, the err will be nil.
-	err, _ := wb.err.Load().(error)
-	return err
+	if err := wb.err.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// setError keeps the first error of the batch.
+func (wb *WriteBatch) setError(err error) {
+	wb.err.CompareAndSwap(nil, &err)
 }
