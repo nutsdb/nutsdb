@@ -2,6 +2,7 @@ package nutsdb
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,6 +55,41 @@ func Test_readEntry(t *testing.T) {
 
 	require.NoError(t, f.release())
 	require.NoError(t, fd.Close())
+}
+
+func Test_readEntryShortRead(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		off       int64
+		valueSize int
+		cut       int64
+		wantErr   error
+	}{
+		{"sequential", 0, 3, 0, nil},
+		{"jump", 1, 3, 0, nil},
+		{"partial jump payload", 1, 128, 1, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data")
+			meta := core.NewMetaData().WithKeySize(1).WithValueSize(uint32(tc.valueSize)).WithBucketId(1)
+			record := core.NewEntry().WithKey([]byte("k")).WithValue(bytes.Repeat([]byte("v"), tc.valueSize)).WithMeta(meta).Encode()
+			data := append(make([]byte, tc.off), record...)
+			require.NoError(t, os.WriteFile(path, append(data, make([]byte, core.MaxEntryHeaderSize)...), 0o600))
+			f, err := newFileRecovery(path, 4096)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, f.release()) }()
+
+			// Remove padding (and optionally one payload byte) after Stat.
+			require.NoError(t, f.fd.Truncate(int64(len(data))-tc.cut))
+			entry, size, err := f.readEntryWithSize(tc.off)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, int64(len(record)), size)
+			if err == nil {
+				require.NotNil(t, entry)
+				require.Equal(t, record, entry.Encode())
+			}
+		})
+	}
 }
 
 func Test_fileRecovery_readBucket(t *testing.T) {

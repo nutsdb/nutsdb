@@ -62,17 +62,20 @@ func (fr *fileRecovery) readEntryWithSize(off int64) (e *core.Entry, entryLen in
 	// Keep isolated reads from disturbing the scan or fetching a whole buffer.
 	buf := fr.header[:min(int64(len(fr.header)), fr.size-off)]
 	sequential := off == fr.readerOff && !fr.closed && len(buf) <= fr.reader.Size()
+	var n int
 	if sequential {
-		// Peek can extend into the next record. Save the bytes for CRC
-		// verification before advancing the reader.
-		peek, err := fr.reader.Peek(len(buf))
-		if err != nil {
-			return nil, 0, err
-		}
-		copy(buf, peek)
-	} else if _, err := fr.fd.ReadAt(buf, off); err != nil {
+		// Save the bytes for CRC verification before advancing the reader.
+		var peek []byte
+		peek, err = fr.reader.Peek(len(buf))
+		n = copy(buf, peek)
+	} else {
+		n, err = fr.fd.ReadAt(buf, off)
+	}
+	// A short lookahead at EOF can still contain a complete entry.
+	if err != nil && (err != io.EOF || n == 0) {
 		return nil, 0, err
 	}
+	buf = buf[:n]
 
 	e = new(core.Entry)
 	headerSize, err := e.ParseMeta(buf)
@@ -106,7 +109,10 @@ func (fr *fileRecovery) readEntryWithSize(off int64) (e *core.Entry, entryLen in
 			return nil, entryLen, err
 		}
 	} else if copied < len(dataBuf) {
-		if _, err := fr.fd.ReadAt(dataBuf[copied:], off+consumed); err != nil {
+		if n, err := fr.fd.ReadAt(dataBuf[copied:], off+consumed); err != nil {
+			if err == io.EOF && n > 0 {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, entryLen, err
 		}
 	}
