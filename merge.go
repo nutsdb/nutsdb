@@ -33,6 +33,10 @@ import (
 
 var ErrDontNeedMerge = errors.New("the number of files waiting to be merged is less than 2")
 
+// mergeLegacyTestHookOnEntry, when set by a test, runs before mergeLegacy
+// looks at an entry, without any lock held.
+var mergeLegacyTestHookOnEntry func(*core.Entry)
+
 func (db *DB) Merge() error {
 	return db.mergeWorker.TriggerMerge()
 }
@@ -74,8 +78,15 @@ func (db *DB) mergeLegacy() error {
 		return err
 	}
 	startFileID := db.MaxFileID
+	db.legacyMerge = newLegacyMergeState(startFileID)
 
 	db.mu.Unlock()
+
+	defer func() {
+		db.mu.Lock()
+		db.legacyMerge = nil
+		db.mu.Unlock()
+	}()
 
 	mergingPath := make([]string, len(pendingMergeFIds))
 
@@ -101,6 +112,10 @@ func (db *DB) mergeLegacy() error {
 						break
 					}
 					continue
+				}
+
+				if mergeLegacyTestHookOnEntry != nil {
+					mergeLegacyTestHookOnEntry(entry)
 				}
 
 				// Index reads can race with commits; use a transaction to avoid inconsistencies.
@@ -188,6 +203,9 @@ func (db *DB) mergeLegacy() error {
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	// Everything live has been copied, and the old files go away now.
+	db.legacyMerge = nil
 
 	for i := 0; i < len(mergingPath); i++ {
 		if err := db.fm.fdm.CloseByPath(mergingPath[i]); err != nil {

@@ -65,6 +65,7 @@ type (
 		statusMgr               *StatusManager
 		transactionMgr          *txManager
 		mergeWorker             *mergeWorker
+		legacyMerge             *legacyMergeState // set while mergeLegacy runs, guarded by mu
 		fm                      *FileManager
 		flock                   *flock.Flock
 		commitBuffer            *bytes.Buffer
