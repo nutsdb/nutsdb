@@ -225,15 +225,27 @@ func (tx *Tx) Commit() (err error) {
 		return nil
 	}
 
+	pendingWriteList := tx.pendingWrites.toList()
+
+	// The copies made for a running merge are written and indexed like any
+	// other entry, but they change nothing, so watchers are not told.
+	mergeCopies, copiedKeys, err := tx.copyForLegacyMerge(pendingWriteList)
+	if err != nil {
+		return err
+	}
+	writeList := pendingWriteList
+	if len(mergeCopies) > 0 {
+		writeList = append(mergeCopies, pendingWriteList...)
+	}
+
 	buff := tx.allocCommitBuffer()
 	defer tx.db.commitBuffer.Reset()
 
 	var records []*core.Record
 
-	pendingWriteList := tx.pendingWrites.toList()
-	lastIndex := len(pendingWriteList) - 1
-	for i := 0; i < len(pendingWriteList); i++ {
-		entry := pendingWriteList[i]
+	lastIndex := len(writeList) - 1
+	for i := 0; i < len(writeList); i++ {
+		entry := writeList[i]
 		entrySize := entry.Size()
 		if entrySize > tx.db.opt.SegmentSize {
 			return ErrDataSizeExceed
@@ -280,12 +292,15 @@ func (tx *Tx) Commit() (err error) {
 		return err
 	}
 
-	if err := tx.buildIdxes(records, pendingWriteList); err != nil {
+	if err := tx.buildIdxes(records, writeList); err != nil {
 		return err
 	}
 	tx.db.RecordCount += curWriteCount
+	for key := range copiedKeys {
+		tx.db.legacyMerge.copied[key] = struct{}{}
+	}
 
-	tx.registerKeysForActiveExpiration(records, pendingWriteList)
+	tx.registerKeysForActiveExpiration(records, writeList)
 
 	if err := tx.buildBucketInIndex(); err != nil {
 		return err
