@@ -1679,7 +1679,6 @@ func (db *DB) Watch(ctx context.Context, bucket string, key []byte, cb func(mess
 		// Use a ticker to process the batch every 100 milliseconds
 		// Avoid CPU busy spinning
 		ticker := time.NewTicker(100 * time.Millisecond)
-		keyWatch := string(key)
 
 		processBatch := func(batch []*Message) error {
 			if len(batch) == 0 {
@@ -1708,7 +1707,7 @@ func (db *DB) Watch(ctx context.Context, bucket string, key []byte, cb func(mess
 			ticker.Stop()
 
 			if subscriber != nil && subscriber.active.Load() {
-				if err := db.watchMgr.unsubscribe(bucket, keyWatch, subscriber.id); err != nil {
+				if err := db.watchMgr.unsubscribe(bucket, subscriber.key, subscriber.id); err != nil {
 					// ignore the error
 				}
 			}
