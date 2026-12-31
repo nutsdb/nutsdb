@@ -27,6 +27,8 @@ type Iterator struct {
 	currentItem *core.Item[core.Record]
 	// Track validity state to avoid unnecessary checks
 	valid bool
+	// Bucket of the iterated tree, needed to report expired keys
+	bucketId core.BucketId
 }
 
 type IteratorOptions struct {
@@ -41,51 +43,27 @@ func NewIterator(tx *Tx, bucket string, options IteratorOptions) *Iterator {
 		return nil
 	}
 	iterator := &Iterator{
-		tx:      tx,
-		options: options,
-		iter:    tx.db.Index.BTree.GetWithDefault(b.Id).Iter(),
+		tx:       tx,
+		bucketId: b.Id,
+		options:  options,
+		iter:     tx.db.Index.BTree.GetWithDefault(b.Id).Iter(),
 	}
 
 	// Initialize position and cache the first item
-	if options.Reverse {
-		iterator.valid = iterator.iter.Last()
-	} else {
-		iterator.valid = iterator.iter.First()
-	}
-
-	if iterator.valid {
-		iterator.currentItem = iterator.iter.Item()
-	}
+	iterator.Rewind()
 
 	return iterator
 }
 
 func (it *Iterator) Rewind() bool {
 	if it.options.Reverse {
-		it.valid = it.iter.Last()
-	} else {
-		it.valid = it.iter.First()
+		return it.settle(it.iter.Last())
 	}
-
-	if it.valid {
-		it.currentItem = it.iter.Item()
-	} else {
-		it.currentItem = nil
-	}
-
-	return it.valid
+	return it.settle(it.iter.First())
 }
 
 func (it *Iterator) Seek(key []byte) bool {
-	it.valid = it.iter.Seek(&core.Item[core.Record]{Key: key})
-
-	if it.valid {
-		it.currentItem = it.iter.Item()
-	} else {
-		it.currentItem = nil
-	}
-
-	return it.valid
+	return it.settle(it.iter.Seek(&core.Item[core.Record]{Key: key}))
 }
 
 func (it *Iterator) Next() bool {
@@ -94,18 +72,35 @@ func (it *Iterator) Next() bool {
 	}
 
 	if it.options.Reverse {
-		it.valid = it.iter.Prev()
-	} else {
-		it.valid = it.iter.Next()
+		return it.settle(it.iter.Prev())
+	}
+	return it.settle(it.iter.Next())
+}
+
+// settle caches the item the underlying iterator is positioned at. Expired
+// items are stepped over in the iteration direction, the same way Get and
+// the range scans filter them out.
+func (it *Iterator) settle(positioned bool) bool {
+	checker := it.tx.db.ttlService.GetChecker()
+
+	for positioned {
+		item := it.iter.Item()
+		if checker.FilterExpiredRecord(it.bucketId, item.Key, item.Record, DataStructureBTree) {
+			it.currentItem = item
+			it.valid = true
+			return true
+		}
+
+		if it.options.Reverse {
+			positioned = it.iter.Prev()
+		} else {
+			positioned = it.iter.Next()
+		}
 	}
 
-	if it.valid {
-		it.currentItem = it.iter.Item()
-	} else {
-		it.currentItem = nil
-	}
-
-	return it.valid
+	it.currentItem = nil
+	it.valid = false
+	return false
 }
 
 func (it *Iterator) Valid() bool {

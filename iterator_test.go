@@ -16,8 +16,10 @@ package nutsdb
 
 import (
 	"testing"
+	"time"
 
 	"github.com/nutsdb/nutsdb/internal/testutils"
+	"github.com/nutsdb/nutsdb/internal/ttl"
 	"github.com/stretchr/testify/require"
 )
 
@@ -444,6 +446,64 @@ func TestIterator_CachedItemConsistency(t *testing.T) {
 				}
 			}
 
+			return nil
+		})
+	})
+}
+
+func TestIterator_SkipsExpiredKeys(t *testing.T) {
+	bucket := "bucket"
+
+	runNutsDBTestWithMockClock(t, nil, func(t *testing.T, db *DB, mc ttl.Clock) {
+		txCreateBucket(t, db, DataStructureBTree, bucket, nil)
+
+		// Keys 0, 2 and 4 expire after one second; keys 1 and 3 are persistent.
+		for i := 0; i < 5; i++ {
+			var keyTTL uint32 = Persistent
+			if i%2 == 0 {
+				keyTTL = 1
+			}
+			txPut(t, db, bucket, testutils.GetTestBytes(i), testutils.GetTestBytes(i), keyTTL, nil, nil)
+		}
+
+		mc.AdvanceTime(1100 * time.Millisecond)
+
+		collect := func(it *Iterator) [][]byte {
+			var keys [][]byte
+			for it.Valid() {
+				keys = append(keys, it.Key())
+				it.Next()
+			}
+			return keys
+		}
+
+		_ = db.View(func(tx *Tx) error {
+			iterator := NewIterator(tx, bucket, IteratorOptions{Reverse: false})
+			defer iterator.Release()
+
+			require.Equal(t, [][]byte{testutils.GetTestBytes(1), testutils.GetTestBytes(3)}, collect(iterator))
+
+			require.True(t, iterator.Rewind())
+			require.Equal(t, testutils.GetTestBytes(1), iterator.Key())
+
+			require.True(t, iterator.Seek(testutils.GetTestBytes(2)))
+			require.Equal(t, testutils.GetTestBytes(3), iterator.Key())
+
+			require.False(t, iterator.Seek(testutils.GetTestBytes(4)))
+			return nil
+		})
+
+		_ = db.View(func(tx *Tx) error {
+			iterator := NewIterator(tx, bucket, IteratorOptions{Reverse: true})
+			defer iterator.Release()
+
+			require.Equal(t, [][]byte{testutils.GetTestBytes(3), testutils.GetTestBytes(1)}, collect(iterator))
+
+			require.True(t, iterator.Rewind())
+			require.Equal(t, testutils.GetTestBytes(3), iterator.Key())
+
+			require.True(t, iterator.Seek(testutils.GetTestBytes(2)))
+			require.Equal(t, testutils.GetTestBytes(1), iterator.Key())
 			return nil
 		})
 	})
